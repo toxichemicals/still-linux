@@ -122,8 +122,6 @@ if [ "$how" = take ]; then
   # backup restore in case this script dies
   if [ "$mode" = tty ]; then watch "$limit" "$android_back"; else arm $((secs + 30)) "$android_back"; fi
   sync
-  # without the display the framework hangs, and its watchdog restarts it
-  echo "stopping zygote"; setprop ctl.stop zygote; sleep 1
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
   if [ "$mode" = tty ]; then run_tty; else "$BIN" fill "$secs"; echo "exit $?"; fi
