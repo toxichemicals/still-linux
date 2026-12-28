@@ -1,7 +1,8 @@
 /* sl-drm-bin tty MODE SECONDS [PID]: a shell on the bare screen.
  * MODE: keys (attached keyboard), ssh (the calling terminal), both, buttons.
  * SECONDS 0 means no limit. PID is the composer to steal the screen from.
- * Holding both volume buttons for 2 seconds always quits. */
+ * Holding both volume buttons for 2 seconds always quits.
+ * Also here: the touch test, which shares the drawing code. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -506,4 +507,111 @@ int tty_main(int argc, char **argv) {
   dup2(2, 1);
   kms_close(&k);
   return shell > 0 ? 0 : 1;
+}
+
+/* ---- sl-drm-bin touch SECONDS [PID]: colour the screen by finger count ---- */
+
+#define SLOTS 64
+struct touch {
+  int fd, slots, slot;      /* slots 0: the old protocol without slots */
+  int down[SLOTS];
+  int count, seen, pending; /* old protocol only */
+};
+
+static int fingers(const struct touch *t) {
+  if (!t->slots) return t->count;
+  int n = 0;
+  for (int i = 0; i < SLOTS; i++) n += t->down[i];
+  return n;
+}
+
+static void touch_event(struct touch *t, const struct input_event *e) {
+  if (e->type == EV_ABS && e->code == ABS_MT_SLOT) t->slot = e->value;
+  else if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID) {
+    if (t->slot >= 0 && t->slot < SLOTS) t->down[t->slot] = e->value >= 0;
+  } else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X) t->seen = 1;
+  else if (e->type == EV_SYN && e->code == SYN_MT_REPORT) { t->pending += t->seen; t->seen = 0; }
+  else if (e->type == EV_SYN && e->code == SYN_REPORT) { t->count = t->pending; t->pending = 0; }
+}
+
+static void touch_draw(int n, int left, int found) {
+  uint32_t bg = n > 1 ? 0xd00000 : n == 1 ? 0x0040e0 : 0x00a000;
+  for (int y = 0; y < k.h; y++)
+    for (int x = 0; x < k.w; x++) k.px[(size_t)y * k.stride + x] = bg;
+  char text[80];
+  int len = snprintf(text, sizeof text, "%sPower: exit | auto exit in %ds",
+                     found ? "" : "NO TOUCHSCREEN | ", left);
+  int col = len < cols ? (cols - len) / 2 : 0;
+  for (int i = 0; i < len && col < cols; i++, col++)
+    draw_char(col, rows, (unsigned char)text[i], 0xffffff, bg, 1);
+  kms_flush(&k);
+}
+
+int touch_main(int argc, char **argv) {
+  long seconds = argc > 1 ? atol(argv[1]) : 0;
+  int composer = argc > 2 ? atoi(argv[2]) : 0;
+  if (seconds < 1) return 2;
+  signal(SIGHUP, SIG_IGN); signal(SIGPIPE, SIG_IGN);
+  signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
+  if (kms_open(&k, composer)) return 1;
+  cols = (k.w - 2 * SIDE) / CW;
+  rows = (k.h - TOP - BOTTOM) / CH;
+
+  struct touch t[MAXDEV] = {0};
+  struct pollfd p[MAXDEV];
+  int n = 0, found = 0;
+  for (int num = 0; num < 64 && n < MAXDEV; num++) {
+    char path[32];
+    snprintf(path, sizeof path, "/dev/input/event%d", num);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) continue;
+    unsigned long keys[KEY_CNT / (8 * sizeof(long)) + 1] = {0};
+    unsigned long axes[ABS_CNT / (8 * sizeof(long)) + 1] = {0};
+    unsigned long props[INPUT_PROP_CNT / (8 * sizeof(long)) + 1] = {0};
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof axes), axes);
+    ioctl(fd, EVIOCGPROP(sizeof props), props);
+    /* touchpads are "pointer" devices: not the screen */
+    int touch = has(axes, ABS_MT_POSITION_X) && !has(props, INPUT_PROP_POINTER);
+    if (!touch && !has(keys, KEY_POWER)) { close(fd); continue; }
+    ioctl(fd, EVIOCGRAB, 1); /* Android must not react */
+    char name[64] = "?";
+    ioctl(fd, EVIOCGNAME(sizeof name), name);
+    fprintf(stderr, "input: %s (%s)\n", name, touch ? "touch" : "power");
+    struct input_absinfo slot;
+    t[n].fd = fd;
+    if (touch && has(axes, ABS_MT_SLOT) && !ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot)) {
+      t[n].slots = 1;
+      t[n].slot = slot.value;
+    }
+    found |= touch;
+    p[n] = (struct pollfd){fd, POLLIN, 0};
+    n++;
+  }
+
+  long end = now_ms() + seconds * 1000;
+  int last = -1, last_left = -1, most = 0;
+  while (!quit && now_ms() < end) {
+    int count = 0, left = (end - now_ms() + 999) / 1000;
+    for (int i = 0; i < n; i++) count += fingers(&t[i]);
+    if (count > most) most = count;
+    if (count != last || left != last_left) touch_draw(count, left, found);
+    last = count; last_left = left;
+    if (poll(p, n, 100) <= 0) continue;
+    for (int i = 0; i < n; i++) {
+      if (!p[i].revents) continue;
+      struct input_event ev[64];
+      ssize_t got = read(p[i].fd, ev, sizeof ev);
+      if (got < 0 && errno == ENODEV) { p[i].fd = -1; memset(&t[i], 0, sizeof t[i]); }
+      for (int j = 0; j < got / (ssize_t)sizeof *ev; j++) {
+        if (ev[j].type == EV_KEY && ev[j].code == KEY_POWER && ev[j].value == 1) quit = 1;
+        touch_event(&t[i], &ev[j]);
+      }
+    }
+  }
+  fprintf(stderr, "most fingers seen: %d\n", most);
+  for (int i = 0; i < n; i++)
+    if (p[i].fd >= 0) close(p[i].fd);
+  kms_close(&k);
+  return 0;
 }

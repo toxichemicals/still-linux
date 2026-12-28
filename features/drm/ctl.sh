@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # sl-drm [probe|take|steal] [seconds]. No argument means take. Never run at boot.
 # sl-drm tty take|steal keys|ssh|both|buttons [seconds]
+# sl-drm test touch [seconds] [steal|take]
 DIR=$(cd "${0%/*}" && pwd)
 BIN=$DIR/bin/sl-drm-bin
 # written here first; publish.sh copies them to /storage/emulated/0/sl-drm
@@ -12,6 +13,7 @@ mode=${1:-take}
 usage() {
   echo "usage: sl-drm [probe|take|steal|log] [seconds]"
   echo "       sl-drm tty take|steal keys|ssh|both|buttons [seconds]"
+  echo "       sl-drm test touch [seconds] [steal|take]"
   exit 1
 }
 attached= # set when the run needs this SSH terminal
@@ -31,6 +33,12 @@ if [ "$mode" = tty ]; then
     /system/bin/sh "$DIR/../distro/ctl.sh" run "$(cat /data/adb/still-linux/distro-default)" true ||
       echo "the distro did not start; the tty will use Android's shell"
   fi
+elif [ "$mode" = test ]; then
+  [ "$2" = touch ] || usage
+  secs=${3:-30} how=${4:-steal} what="test touch"
+  case "$how" in take|steal) ;; *) usage ;; esac
+  case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
+  [ "$secs" -ge 1 ] && [ "$secs" -le 60 ] || { echo "seconds: 1 to 60"; exit 1; }
 else
   how=$mode what=$mode secs=${2:-10}
   case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
@@ -56,7 +64,7 @@ case "$mode" in
     sh "$DIR/publish.sh" now
     exit 0 ;;
   log) exec cat "$LATEST" ;;
-  take|steal|tty) ;;
+  take|steal|tty|test) ;;
   *) usage ;;
 esac
 
@@ -128,7 +136,11 @@ if [ "$how" = take ]; then
   # reconnect Wi-Fi ourselves if Android drops it (see sl-ctl net)
   chmod 755 "$DIR/../net/dhcp.sh"
   setsid sh "$DIR/../net/ctl.sh" watch >> "$SL_STAMP" 2>&1 < /dev/null 3>&- &
-  if [ "$mode" = tty ]; then run_tty; else "$BIN" fill "$secs"; echo "exit $?"; fi
+  case "$mode" in
+    tty) run_tty ;;
+    test) "$BIN" touch "$secs"; echo "exit $?" ;;
+    *) "$BIN" fill "$secs"; echo "exit $?" ;;
+  esac
   kernel_log
   restore
   disarm
@@ -141,7 +153,11 @@ else
   if [ "$mode" = tty ]; then watch "$limit" "$thaw"; else arm $((secs + 15)) "$thaw"; fi
   framework=$(pidof system_server)
   sync
-  if [ "$mode" = tty ]; then run_tty "$pid"; else "$BIN" steal "$pid" "$secs"; echo "exit $?"; fi
+  case "$mode" in
+    tty) run_tty "$pid" ;;
+    test) "$BIN" touch "$secs" "$pid"; echo "exit $?" ;;
+    *) "$BIN" steal "$pid" "$secs"; echo "exit $?" ;;
+  esac
   kill -CONT "$pid"
   # no composer restart after a clean run: that soft reboots the phone
   kernel_log

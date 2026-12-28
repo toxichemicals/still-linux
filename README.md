@@ -65,6 +65,7 @@ Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 | `take [seconds]` | Stops Android's display stack, fills the screen teal, restarts Android's display. |
 | `steal [seconds]` | Borrows the composer's display handle, freezes the composer, fills the screen, unfreezes it. |
 | `tty take\|steal INPUT [seconds]` | A shell on the phone's screen. See [TTY](#tty). |
+| `test touch [seconds] [steal\|take]` | Green screen, blue with one finger, red with more. Power exits. 30 seconds by default, 60 at most; uses `steal` unless told otherwise. |
 | `log` | Prints the latest log. |
 
 For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's script dies, a backup timer restores the display (`take`) or unfreezes the composer (`steal`).

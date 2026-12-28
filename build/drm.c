@@ -248,6 +248,7 @@ int main(int argc, char **argv) {
   const char *cmd = argc > 1 ? argv[1] : "";
   struct kms k;
   if (!strcmp(cmd, "tty")) return tty_main(argc - 1, argv + 1);
+  if (!strcmp(cmd, "touch")) return touch_main(argc - 1, argv + 1);
   if (!strcmp(cmd, "steal") && argc == 4)
     return kms_open(&k, atoi(argv[2])) ? 1 : fill(&k, atoi(argv[3]));
   if (!strcmp(cmd, "fill") && argc == 3)
@@ -260,6 +261,6 @@ int main(int argc, char **argv) {
     return find_screen(fd, &s) != 0;
   }
   fputs("usage: sl-drm-bin probe | fill SECONDS | steal PID SECONDS |\n"
-        "       tty keys|ssh|both|buttons SECONDS [PID]\n", stderr);
+        "       tty keys|ssh|both|buttons SECONDS [PID] | touch SECONDS [PID]\n", stderr);
   return 2;
 }
