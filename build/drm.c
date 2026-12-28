@@ -1,5 +1,6 @@
 /* sl-drm-bin: probe | fill SECONDS | steal PID SECONDS. Raw KMS ioctls, no libdrm. */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -78,7 +79,28 @@ static int find_screen(int fd, struct screen *s) {
   return found;
 }
 
-/* Turn off other layers on our CRTC so they don't cover the picture. */
+/* Qualcomm planes keep private settings from the last client. A scaler left
+ * over from Android makes SETCRTC fail with "Invalid argument". Zero them. */
+static void reset_plane(int fd, uint32_t plane) {
+  uint32_t ids[128];
+  uint64_t vals[128];
+  struct drm_mode_obj_get_properties list = {.obj_id = plane, .obj_type = DRM_MODE_OBJECT_PLANE,
+      .props_ptr = P(ids), .prop_values_ptr = P(vals), .count_props = 128};
+  if (io(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &list, "plane properties")) return;
+  for (unsigned i = 0; i < list.count_props && i < 128; i++) {
+    struct drm_mode_get_property info = {.prop_id = ids[i]};
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &info)) continue;
+    if (strcmp(info.name, "scaler_v2") && strcmp(info.name, "excl_rect_v1") &&
+        strcmp(info.name, "csc_v1")) continue;
+    struct drm_mode_obj_set_property zero = {.value = 0, .prop_id = ids[i], .obj_id = plane,
+                                             .obj_type = DRM_MODE_OBJECT_PLANE};
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_SETPROPERTY, &zero))
+      printf("plane %u: could not reset %s: %s\n", plane, info.name, strerror(errno));
+  }
+}
+
+/* Turn off other layers on our CRTC so they don't cover the picture, then
+ * reset every plane that no other CRTC is using. */
 static void clear_planes(int fd, uint32_t crtc) {
   uint32_t ids[256];
   struct drm_set_client_cap cap = {DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1};
@@ -87,9 +109,12 @@ static void clear_planes(int fd, uint32_t crtc) {
   if (io(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res, "planes")) return;
   for (unsigned i = 0; i < res.count_planes && i < 256; i++) {
     struct drm_mode_get_plane p = {.plane_id = ids[i]};
-    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) || p.crtc_id != crtc) continue;
-    struct drm_mode_set_plane off = {.plane_id = ids[i]};
-    io(fd, DRM_IOCTL_MODE_SETPLANE, &off, "disable plane");
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) || (p.crtc_id && p.crtc_id != crtc)) continue;
+    if (p.crtc_id) {
+      struct drm_mode_set_plane off = {.plane_id = ids[i]};
+      io(fd, DRM_IOCTL_MODE_SETPLANE, &off, "disable plane");
+    }
+    reset_plane(fd, ids[i]);
   }
 }
 
