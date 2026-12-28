@@ -20,4 +20,7 @@ want=$(awk '$2 == "rootfs.tar.xz" || $2 == "*rootfs.tar.xz" { print $1 }' "$tmp/
 have=$(sha256sum "$tmp/rootfs.tar.xz" | awk '{ print $1 }')
 [ -n "$want" ] && [ "$want" = "$have" ] || { echo "checksum mismatch"; exit 1; }
 echo "==> Unpacking"
-/usr/bin/tar -xJf "$tmp/rootfs.tar.xz" -C "$2" --numeric-owner --xattrs --xattrs-include='*'
+# GNU tar, by path: Alpine has it in /bin, other layouts in /usr/bin
+tar=/bin/tar
+[ -x /usr/bin/tar ] && tar=/usr/bin/tar
+"$tar" -xJf "$tmp/rootfs.tar.xz" -C "$2" --numeric-owner --xattrs --xattrs-include='*'
