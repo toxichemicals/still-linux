@@ -22,6 +22,14 @@ if [ "$mode" = tty ]; then
   case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
   [ -z "$attached" ] || [ -t 0 ] || { echo "$input input needs a terminal (use an SSH shell)"; exit 1; }
   what="tty $how $input"
+  # open the tty in the default distro, if there is one
+  if [ -f /data/adb/still-linux/distro-default ]; then
+    export SL_SHELL="$DIR/../distro/shell.sh"
+    chmod 755 "$SL_SHELL"
+    # start it now, while Android is still up to tell us the DNS servers
+    /system/bin/sh "$DIR/../distro/ctl.sh" run "$(cat /data/adb/still-linux/distro-default)" true ||
+      echo "the distro did not start; the tty will use Android's shell"
+  fi
 else
   how=$mode what=$mode secs=${2:-10}
   case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac

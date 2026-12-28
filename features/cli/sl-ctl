@@ -5,13 +5,14 @@ usage() {
   echo "usage: sl-ctl ssh start|stop|status|boot|login|passwd|port [number]"
   echo "       sl-ctl drm probe|take|steal|log [seconds]"
   echo "       sl-ctl drm tty take|steal keys|ssh|both|buttons [seconds]"
+  echo "       sl-ctl distro list|install|use|enter|run|stop|remove [...]"
   exit 1
 }
-case "$1" in ssh|drm) CTL=$FEATURES/$1/ctl.sh ;; *) usage ;; esac
+case "$1" in ssh|drm|distro) CTL=$FEATURES/$1/ctl.sh ;; *) usage ;; esac
 shift
+if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$CTL" "$@"; fi
 # arguments end up in a root command line, so allow plain words only
 for a in "$@"; do
-  case "$a" in *[!a-z0-9-]*) usage ;; esac
+  case "$a" in *[!a-z0-9-]*) echo "run this from a root shell to pass: $a"; exit 1 ;; esac
 done
-if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$CTL" "$@"; fi
 exec su -c "/system/bin/sh $CTL $*"

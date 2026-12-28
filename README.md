@@ -2,7 +2,7 @@
 
 It's a phone, but it's still Linux. A Magisk module for aarch64 Android.
 
-**Status:** early. SSH at boot, the `sl-ctl` command, and experimental direct screen access (`sl-drm`). `probe`, `take` and `steal` have run on a moto g stylus 2025 (Android 16); the tty is untested on hardware.
+**Status:** early. SSH at boot, the `sl-ctl` command, Linux distros in chroots (untested on hardware), and experimental direct screen access (`sl-drm`). `probe`, `take` and `steal` have run on a moto g stylus 2025 (Android 16); the tty is untested on hardware.
 
 ## Install
 
@@ -31,6 +31,27 @@ Off by default; turn it on from the Action menu. The system command appears afte
 - ed25519 keys. RSA is not supported (built without OpenSSL).
 - Key login by default. For password login, run `sl-ctl ssh passwd`, then `sl-ctl ssh login`. This opens **root password login on every network** the phone joins.
 - Config and keys live in `/data/adb/still-linux/ssh/`.
+
+## Distros
+
+Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
+
+    sl-ctl distro install debian     # or arch, alpine
+    sl-ctl distro use debian         # default for sl-sh and the tty
+    sl-sh                            # enter the default
+    sl-sh arch                       # enter another
+    sl-ctl distro run debian apt update
+    sl-ctl distro list|stop NAME|remove NAME
+
+`sl-sh` comes with `sl-ctl`; without it, use `sl-ctl distro enter`. Over SSH, `ssh -t root@PHONE_IP sl-sh` goes straight in.
+
+- The tty opens in the default distro. If it cannot start, you get Android's shell.
+- Each running distro has its own mount namespace, shared by all its shells. `stop` kills everything in it.
+- Shared storage is at `/sdcard`. Deleting files there deletes your real files.
+- Processes and network are shared with Android. There is no systemd.
+- Alpine is bundled, with its signature checked at build time. Debian (trixie) and Arch come from images.linuxcontainers.org over HTTPS with a checksum, not a signature.
+- DNS is taken from Android when a distro starts. To override it, put addresses in `/data/adb/still-linux/dns`.
+- Distros live in `/data/adb/still-linux/distros/` and survive uninstall.
 
 ## Screen (experimental)
 
