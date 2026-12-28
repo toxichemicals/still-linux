@@ -7,10 +7,11 @@ usage() {
   echo "       sl-ctl drm tty take|steal keys|ssh|both|buttons [seconds]"
   echo "       sl-ctl distro list|install|use|enter|run|stop|remove [...]"
   echo "       sl-ctl distro-tty-auto-enter [on|off]"
+  echo "       sl-ctl net setup|on|off|status"
   exit 1
 }
 case "$1" in
-  ssh|drm|distro) CTL=$FEATURES/$1/ctl.sh; shift ;;
+  ssh|drm|distro|net) CTL=$FEATURES/$1/ctl.sh; shift ;;
   distro-tty-auto-enter) CTL=$FEATURES/distro/ctl.sh; shift; set -- tty-auto-enter "$@" ;;
   *) usage ;;
 esac

@@ -101,6 +101,10 @@ Untested on hardware. To try Weston in Debian, start `sl-ctl drm tty take keys 3
 
 Install the packages before starting the tty, since the network may drop with Android stopped.
 
+### Wi-Fi fallback
+
+Untested on hardware. Run `sl-ctl net setup` once and enter your network. During `take`, if `wlan0` loses its address, still-linux connects with its own `wpa_supplicant` and DHCP, then stops them before Android comes back. The password is stored in plain text, readable by root only, in `/data/adb/still-linux/net/`. WPA2 and open networks only. The phone's IP address may change.
+
 ### Logs
 
 Logs are written to `/data/adb/still-linux/drm-logs/` and copied to `/storage/emulated/0/sl-drm/`:

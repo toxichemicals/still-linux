@@ -102,7 +102,8 @@ svc=$(composer)
 fresh="setprop ctl.stop zygote; setprop ctl.stop surfaceflinger; setprop ctl.stop $svc; sleep 2; setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote"
 # a compositor we lent the screen to must be gone before Android can have it
 unseat="p=\$(cat /dev/still-linux/seatd.sock.client 2>/dev/null); [ -z \"\$p\" ] || kill -9 \$p"
-android_back="$unseat; $fresh; echo still-linux-drm > /sys/power/wake_unlock"
+netdown="sh $DIR/../net/ctl.sh down"
+android_back="$unseat; $netdown; $fresh; echo still-linux-drm > /sys/power/wake_unlock"
 restore() { eval "$android_back"; }
 echo "$SL_STAMP" > "$LOGDIR/unfinished" # removed when the run ends
 echo still-linux-drm > /sys/power/wake_lock
@@ -124,6 +125,9 @@ if [ "$how" = take ]; then
   sync
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
+  # reconnect Wi-Fi ourselves if Android drops it (see sl-ctl net)
+  chmod 755 "$DIR/../net/dhcp.sh"
+  setsid sh "$DIR/../net/ctl.sh" watch >> "$SL_STAMP" 2>&1 < /dev/null 3>&- &
   if [ "$mode" = tty ]; then run_tty; else "$BIN" fill "$secs"; echo "exit $?"; fi
   kernel_log
   restore
