@@ -78,7 +78,11 @@ For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's scri
 | `ssh` | The terminal running the command, which also mirrors the output. |
 | `keys` | A keyboard attached to the phone (US layout). |
 | `both` | Both of the above. |
-| `buttons` | Power opens a menu of test commands; volume keys move. |
+| `buttons` | Nothing but the [button menu](#button-menu). |
+
+#### Button menu
+
+In every input mode, press Power for the menu. Volume keys move and Power selects. It has a few shell commands, **Bail out of TTY**, **Reboot** and **Power off**; the last three ask for a second press. If a compositor has the screen, it is paused while the menu is up, and the shell commands are replaced by **Kill compositor**.
 
 - The time limit is optional. Without one the tty runs until you type `exit`.
 - **Holding both volume keys for 2 seconds always quits.**
@@ -89,6 +93,8 @@ For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's scri
 ### Wayland compositors
 
 In a `tty take`, sl-drm speaks the `seatd` protocol, so a compositor that uses `libseat` can ask for the screen. The tty lets go, and takes the screen back when the compositor exits or crashes. Holding both volume keys for 2 seconds kills the compositor; hold them again to quit the tty. `tty steal` never lends the screen.
+
+The Power menu pauses a compositor the way a VT switch would.
 
 Untested on hardware. To try Weston in Debian, start `sl-ctl drm tty take keys 300`, then:
 

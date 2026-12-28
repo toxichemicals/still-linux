@@ -89,22 +89,33 @@ static uint32_t rgb(VTermColor c) {
   return c.rgb.red << 16 | c.rgb.green << 8 | c.rgb.blue;
 }
 
-/* the menu driven by the phone's buttons */
-static const struct { const char *label, *input; } menu[] = {
-  {"Exit tty", NULL},
-  {"Show system (uname -a)", "uname -a\n"},
-  {"Show date", "date\n"},
-  {"Show network (ip addr)", "ip -4 addr\n"},
-  {"List / (ls /)", "ls /\n"},
-  {"Memory (free -h)", "free -h\n"},
-  {"Kernel log (dmesg | tail)", "dmesg | tail -n 20\n"},
-  {"Press Enter", "\r"},
-  {"Press Ctrl-C", "\003"},
-  {"Clear screen", "clear\n"},
-  {"Close menu", ""},
+/* The menu driven by the phone's buttons. Power opens it in every mode. */
+enum { CLOSE, TYPE, KILL, EXIT, REBOOT, POWEROFF };
+static const struct { const char *label; int action; const char *input; } menu[] = {
+  {"Close menu", CLOSE, NULL},
+  {"Show system (uname -a)", TYPE, "uname -a\n"},
+  {"Show date", TYPE, "date\n"},
+  {"Show network (ip addr)", TYPE, "ip -4 addr\n"},
+  {"List / (ls /)", TYPE, "ls /\n"},
+  {"Memory (free -h)", TYPE, "free -h\n"},
+  {"Kernel log (dmesg | tail)", TYPE, "dmesg | tail -n 20\n"},
+  {"Press Enter", TYPE, "\r"},
+  {"Press Ctrl-C", TYPE, "\003"},
+  {"Clear screen", TYPE, "clear\n"},
+  {"Kill compositor", KILL, NULL},
+  {"Bail out of TTY", EXIT, NULL},
+  {"Reboot", REBOOT, NULL},
+  {"Power off", POWEROFF, NULL},
 };
 #define ITEMS (int)(sizeof menu / sizeof *menu)
-static int menu_open, menu_at, buttons_mode;
+static int menu_open, menu_at, confirm;
+
+/* While a compositor runs, typing into the hidden shell is no use. */
+static int shown(int i) {
+  if (menu[i].action == TYPE) return !seat_active();
+  if (menu[i].action == KILL) return seat_active();
+  return 1;
+}
 
 static void draw_text(int row, const char *s, uint32_t fg, uint32_t bg) {
   int col = 0;
@@ -125,13 +136,17 @@ static void redraw(void) {
       draw_char(col, row, cell.chars[0], invert ? bg : fg, invert ? fg : bg,
                 cell.width == 2 && col + 1 < cols ? 2 : 1);
     }
-  if (buttons_mode && !menu_open)
-    draw_text(rows - 1, " Power: menu | hold both volume keys: quit", 0, 0x00b894);
+  /* in the bottom margin, so it covers none of the terminal */
+  draw_text(rows, "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
   if (menu_open) {
     draw_text(0, " Volume: move    Power: select", 0, 0x00b894);
-    for (int i = 0; i < ITEMS; i++)
-      draw_text(i + 1, menu[i].label, i == menu_at ? 0 : 0xffffff,
-                i == menu_at ? 0xffffff : 0x303030);
+    for (int i = 0, row = 1; i < ITEMS; i++) {
+      if (!shown(i)) continue;
+      char label[64];
+      snprintf(label, sizeof label, "%s%s", menu[i].label,
+               i == menu_at && confirm ? " - Power again to confirm" : "");
+      draw_text(row++, label, i == menu_at ? 0 : 0xffffff, i == menu_at ? 0xffffff : 0x303030);
+    }
   }
   kms_flush(&k);
 }
@@ -189,6 +204,7 @@ static void grab_keyboards(int on) {
 }
 static void seat_acquire(void) {
   fprintf(stderr, "seat: a program asked for the screen\n");
+  menu_open = 0;
   grab_keyboards(0);
   kms_pause();
 }
@@ -196,6 +212,7 @@ static void seat_release(void) {
   fprintf(stderr, "seat: screen returned\n");
   if (kms_resume(&k)) quit = 1; /* cannot draw: end, so Android comes back */
   grab_keyboards(1);
+  menu_open = 0;
   dirty = 1;
 }
 /* only display and input devices */
@@ -211,13 +228,18 @@ static int seat_open(const char *path) {
     perror("seat: SET_MASTER");
   return fd;
 }
-/* the client holds a copy of fd, so revoke through ours before closing it */
-static void seat_shut(int fd) {
+/* the client holds a copy of fd, so revoke through ours */
+static void seat_suspend(int fd) {
   ioctl(fd, DRM_IOCTL_DROP_MASTER, 0); /* fails harmlessly on non-cards */
   ioctl(fd, 0x40044591 /* EVIOCREVOKE */, 0);
+}
+static void seat_restore(int fd) { ioctl(fd, DRM_IOCTL_SET_MASTER, 0); /* cards only */ }
+static void seat_shut(int fd) {
+  seat_suspend(fd);
   close(fd);
 }
-static const struct seat_ops seat_ops = {seat_acquire, seat_open, seat_shut, seat_release};
+static const struct seat_ops seat_ops = {seat_acquire, seat_open,    seat_shut,
+                                         seat_release, seat_suspend, seat_restore};
 
 /* US layout: plain and shifted characters by key code */
 static const char plain[] =
@@ -265,6 +287,55 @@ static void key(int code, int value) {
   send_pty(&c, 1);
 }
 
+/* If a compositor has the screen, pause it for as long as the menu is up. */
+static void show_menu(void) {
+  if (seat_active()) {
+    seat_pause();
+    if (!seat_active()) return; /* it hung up: the screen is already back */
+    grab_keyboards(1);
+    if (kms_resume(&k)) quit = 1;
+  }
+  menu_open = 1;
+  menu_at = confirm = 0;
+  dirty = 1;
+}
+static void hide_menu(void) {
+  menu_open = 0;
+  dirty = 1;
+  if (!seat_active()) return;
+  grab_keyboards(0);
+  kms_pause();
+  seat_resume();
+}
+
+/* run directly, so a busy or broken shell cannot block it */
+static void reboot_phone(const char *flag) {
+  sync();
+  if (!fork()) {
+    execl("/system/bin/reboot", "reboot", flag, (char *)NULL);
+    _exit(127);
+  }
+}
+
+static void select_item(void) {
+  int action = menu[menu_at].action;
+  if (action >= EXIT && !confirm) { confirm = 1; return; }
+  switch (action) {
+    case CLOSE: hide_menu(); break;
+    case TYPE: send_str(menu[menu_at].input); hide_menu(); break;
+    case KILL: seat_evict(); break;
+    case EXIT: quit = 1; break;
+    case REBOOT: reboot_phone(NULL); hide_menu(); break;
+    case POWEROFF: reboot_phone("-p"); hide_menu(); break;
+  }
+}
+
+static void move_menu(int step) {
+  do menu_at = (menu_at + step + ITEMS) % ITEMS;
+  while (!shown(menu_at));
+  confirm = 0;
+}
+
 static int volup, voldown;
 static long both_since;
 
@@ -275,16 +346,12 @@ static int button(int code, int value) {
   if (code == KEY_VOLUMEDOWN) voldown = value != 0;
   if (volup && voldown) { if (!both_since) both_since = now_ms(); }
   else both_since = 0;
-  if (!buttons_mode || value != 1 || seat_active()) return 1;
+  if (value != 1) return 1;
   dirty = 1;
-  if (!menu_open) { if (code == KEY_POWER) menu_open = 1; return 1; }
-  if (code == KEY_VOLUMEUP) menu_at = (menu_at + ITEMS - 1) % ITEMS;
-  if (code == KEY_VOLUMEDOWN) menu_at = (menu_at + 1) % ITEMS;
-  if (code == KEY_POWER) {
-    menu_open = 0;
-    if (menu[menu_at].input) send_str(menu[menu_at].input);
-    else quit = 1;
-  }
+  if (!menu_open) { if (code == KEY_POWER) show_menu(); return 1; }
+  if (code == KEY_VOLUMEUP) move_menu(-1);
+  if (code == KEY_VOLUMEDOWN) move_menu(1);
+  if (code == KEY_POWER) select_item();
   return 1;
 }
 
@@ -343,8 +410,8 @@ int tty_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "";
   int use_ssh = !strcmp(mode, "ssh") || !strcmp(mode, "both");
   int use_keys = !strcmp(mode, "keys") || !strcmp(mode, "both");
-  buttons_mode = !strcmp(mode, "buttons");
-  if (!(use_ssh || use_keys || buttons_mode) || argc < 3) {
+  int buttons_only = !strcmp(mode, "buttons");
+  if (!(use_ssh || use_keys || buttons_only) || argc < 3) {
     fputs("usage: sl-drm-bin tty keys|ssh|both|buttons SECONDS [PID]\n", stderr);
     return 2;
   }
@@ -398,7 +465,7 @@ int tty_main(int argc, char **argv) {
     /* if Android restarted the composer, give the screen back to it */
     if (composer && kill(composer, 0)) break;
     if (now - scanned >= 2000) { scan_input(use_keys); scanned = now; }
-    if (dirty && !seat_active() && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
+    if (dirty && (!seat_active() || menu_open) && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
 
     struct pollfd p[4 + MAXDEV];
     p[0] = (struct pollfd){master, POLLIN, 0};
@@ -407,7 +474,7 @@ int tty_main(int argc, char **argv) {
     int count = ndev, seat[2];
     seat_pollfds(seat);
     for (int i = 0; i < 2; i++) p[2 + count + i] = (struct pollfd){seat[i], POLLIN, 0};
-    if (poll(p, 4 + count, dirty && !seat_active() ? 30 : 200) < 0) continue;
+    if (poll(p, 4 + count, dirty && (!seat_active() || menu_open) ? 30 : 200) < 0) continue;
     char buf[4096];
     if (p[0].revents) {
       ssize_t n = read(master, buf, sizeof buf);

@@ -22,7 +22,7 @@ enum { SEAT_OPENED = 1, SEAT_CLOSED, DEVICE_OPENED, DEVICE_CLOSED, DISABLE, ENAB
 struct header { uint16_t opcode, size; };
 
 static const struct seat_ops *ops;
-static int server = -1, client = -1, seated;
+static int server = -1, client = -1, seated, paused, acked;
 static pid_t peer;
 static int held[MAXFD]; /* device id is the index; value is fd + 1 */
 static char in[4096], pidfile[128], sockpath[108];
@@ -54,6 +54,7 @@ static void fail(int error) { put(FAILED, &error, sizeof error, -1); }
 static void relinquish(void) { /* take back everything the client had */
   for (int i = 0; i < MAXFD; i++)
     if (held[i]) { ops->close_device(held[i] - 1); held[i] = 0; }
+  paused = 0;
   if (seated) { seated = 0; ops->release(); }
 }
 
@@ -90,6 +91,7 @@ static void message(int opcode, const char *body, size_t size) {
       int id = 0;
       while (id < MAXFD && held[id]) id++;
       if (id == MAXFD) { fail(EMFILE); return; }
+      if (paused) { fail(EPERM); return; }
       int fd = ops->open_device(body + 2);
       if (fd < 0) { fail(errno); return; }
       held[id] = fd + 1;
@@ -110,7 +112,7 @@ static void message(int opcode, const char *body, size_t size) {
       relinquish();
       put(SERVER(SEAT_CLOSED), NULL, 0, -1); /* the client hangs up once it has this */
       return;
-    case DISABLE_SEAT: put(SERVER(SEAT_DISABLED), NULL, 0, -1); return;
+    case DISABLE_SEAT: acked = 1; put(SERVER(SEAT_DISABLED), NULL, 0, -1); return;
     case SWITCH_SESSION: put(SERVER(SESSION_SWITCHED), NULL, 0, -1); return;
     default: drop();
   }
@@ -167,6 +169,28 @@ void seat_handle(void) {
   /* so the backup watchdog can kill it if we die */
   FILE *f = fopen(pidfile, "w");
   if (f) { fprintf(f, "%d\n", (int)peer); fclose(f); }
+}
+
+/* what seatd does on a VT switch: compositors already know how to handle it */
+void seat_pause(void) {
+  if (!seated || paused) return;
+  paused = 1;
+  acked = 0;
+  put(SERVER(DISABLE), NULL, 0, -1);
+  for (int i = 0; i < 20 && client >= 0 && !acked; i++) { /* give it a second or so */
+    struct pollfd p = {client, POLLIN, 0};
+    if (poll(&p, 1, 50) > 0) readable();
+  }
+  for (int i = 0; i < MAXFD; i++) /* take it back even if it did not answer */
+    if (held[i]) ops->pause_device(held[i] - 1);
+}
+
+void seat_resume(void) {
+  if (!seated || !paused) return;
+  paused = 0;
+  for (int i = 0; i < MAXFD; i++)
+    if (held[i]) ops->resume_device(held[i] - 1);
+  put(SERVER(ENABLE), NULL, 0, -1);
 }
 
 void seat_evict(void) {
