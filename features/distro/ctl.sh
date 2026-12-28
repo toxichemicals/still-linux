@@ -80,7 +80,8 @@ inside() { # inside NAME CMD...: run CMD in a started distro
   p=$(holder "$n") || die "$n is not running"
   exec "$BB" nsenter -t "$p" -m "$BB" chroot "$ROOTS/$n" /usr/bin/env -i \
     HOME=/root USER=root LOGNAME=root TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    SEATD_SOCK=/dev/still-linux/seatd.sock LIBSEAT_BACKEND=seatd "$@"
 }
 login='cd; s=/bin/sh; [ -x /bin/bash ] && s=/bin/bash; SHELL=$s exec $s -l'
 

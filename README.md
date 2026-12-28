@@ -86,6 +86,21 @@ For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's scri
 - With `steal`, Android is left frozen behind the tty and may soft reboot itself on long runs. The tty then quits.
 - The screen is 50 columns by 57 rows. A larger SSH window will not match full-screen programs.
 
+### Wayland compositors
+
+In a `tty take`, sl-drm speaks the `seatd` protocol, so a compositor that uses `libseat` can ask for the screen. The tty lets go, and takes the screen back when the compositor exits or crashes. Holding both volume keys for 2 seconds kills the compositor; hold them again to quit the tty. `tty steal` never lends the screen.
+
+Untested on hardware. To try Weston in Debian, start `sl-ctl drm tty take keys 300`, then:
+
+    sl-sh debian
+    apt install weston udev
+    export SYSTEMD_IGNORE_CHROOT=1    # otherwise udev does nothing in a chroot
+    /usr/lib/systemd/systemd-udevd --daemon && udevadm trigger --action=add && udevadm settle
+    mkdir -p -m 700 /run/user/0
+    XDG_RUNTIME_DIR=/run/user/0 weston --backend=drm --renderer=pixman
+
+Install the packages before starting the tty, since the network may drop with Android stopped.
+
 ### Logs
 
 Logs are written to `/data/adb/still-linux/drm-logs/` and copied to `/storage/emulated/0/sl-drm/`:

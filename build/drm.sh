@@ -23,6 +23,6 @@ python3 "$here/font.py" "gallant-$fb.hex" font.h
 
 "$cache/zig-0.17.1/bin/python" -m ziglang cc -target "${SL_TARGET:-aarch64-linux-musl}" \
   -O2 -static -s -I"$here" -I. -I"libvterm-$vt/include" -I"libvterm-$vt/src" \
-  "$here/drm.c" "$here/tty.c" "libvterm-$vt"/src/*.c -o "$out/sl-drm-bin"
+  "$here/drm.c" "$here/tty.c" "$here/seat.c" "libvterm-$vt"/src/*.c -o "$out/sl-drm-bin"
 { echo "libvterm"; cat "libvterm-$vt/LICENSE"; echo; cat "$here/gallant-license.txt"; } \
   > "$out/THIRD-PARTY-LICENSES"

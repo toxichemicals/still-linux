@@ -169,6 +169,21 @@ void kms_flush(struct kms *k) {
   ioctl(cur.fd, DRM_IOCTL_MODE_DIRTYFB, &dirty); /* command-mode panels */
 }
 
+void kms_pause(void) {
+  io(cur.fd, DRM_IOCTL_DROP_MASTER, 0, "DROP_MASTER");
+}
+
+int kms_resume(struct kms *k) {
+  if (io(cur.fd, DRM_IOCTL_SET_MASTER, 0, "SET_MASTER")) return 1;
+  clear_planes(cur.fd, cur.screen.crtc);
+  struct drm_mode_crtc set = {.crtc_id = cur.screen.crtc, .fb_id = cur.fb.fb_id,
+                              .mode = cur.screen.mode, .mode_valid = 1,
+                              .set_connectors_ptr = P(&cur.screen.conn), .count_connectors = 1};
+  if (io(cur.fd, DRM_IOCTL_MODE_SETCRTC, &set, "SETCRTC")) return 1;
+  kms_flush(k);
+  return 0;
+}
+
 void kms_close(struct kms *k) {
   if (cur.old.fb_id) {
     cur.old.set_connectors_ptr = P(&cur.screen.conn);

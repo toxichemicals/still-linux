@@ -7,18 +7,25 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <vterm.h>
 #include "font.h" /* generated: FONT_W, FONT_H, font[] */
+#include <drm/drm.h>
 #include "kms.h"
+#include "seat.h"
+
+#define SEAT_DIR "/dev/still-linux"
+#define SEAT_SOCK SEAT_DIR "/seatd.sock"
 
 #define SCALE 2
 #define CW (FONT_W * SCALE)
@@ -164,7 +171,8 @@ static void scan_input(int want_keyboard) {
     int keyboard = has(bits, KEY_A) && has(bits, KEY_ENTER);
     int button = has(bits, KEY_VOLUMEUP) || has(bits, KEY_VOLUMEDOWN) || has(bits, KEY_POWER);
     if (!button && !(keyboard && want_keyboard)) { close(fd); continue; }
-    ioctl(fd, EVIOCGRAB, 1); /* Android must not react to these too */
+    /* Android must not react to these too. A compositor owns the keyboard. */
+    if (!(seat_active() && keyboard)) ioctl(fd, EVIOCGRAB, 1);
     dev[ndev].fd = fd; dev[ndev].num = n; dev[ndev].keyboard = keyboard && want_keyboard;
     char name[64] = "?";
     ioctl(fd, EVIOCGNAME(sizeof name), name);
@@ -172,6 +180,44 @@ static void scan_input(int want_keyboard) {
     ndev++;
   }
 }
+
+/* ---- lending the screen to a compositor ---- */
+
+static void grab_keyboards(int on) {
+  for (int i = 0; i < ndev; i++)
+    if (dev[i].keyboard) ioctl(dev[i].fd, EVIOCGRAB, on);
+}
+static void seat_acquire(void) {
+  fprintf(stderr, "seat: a program asked for the screen\n");
+  grab_keyboards(0);
+  kms_pause();
+}
+static void seat_release(void) {
+  fprintf(stderr, "seat: screen returned\n");
+  if (kms_resume(&k)) quit = 1; /* cannot draw: end, so Android comes back */
+  grab_keyboards(1);
+  dirty = 1;
+}
+/* only display and input devices */
+static int seat_open(const char *path) {
+  char real[PATH_MAX];
+  if (!realpath(path, real)) return -1;
+  if (strncmp(real, "/dev/dri/", 9) && strncmp(real, "/dev/input/event", 16)) {
+    errno = EPERM;
+    return -1;
+  }
+  int fd = open(real, O_RDWR | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+  if (fd >= 0 && !strncmp(real, "/dev/dri/card", 13) && ioctl(fd, DRM_IOCTL_SET_MASTER, 0))
+    perror("seat: SET_MASTER");
+  return fd;
+}
+/* the client holds a copy of fd, so revoke through ours before closing it */
+static void seat_shut(int fd) {
+  ioctl(fd, DRM_IOCTL_DROP_MASTER, 0); /* fails harmlessly on non-cards */
+  ioctl(fd, 0x40044591 /* EVIOCREVOKE */, 0);
+  close(fd);
+}
+static const struct seat_ops seat_ops = {seat_acquire, seat_open, seat_shut, seat_release};
 
 /* US layout: plain and shifted characters by key code */
 static const char plain[] =
@@ -229,7 +275,7 @@ static int button(int code, int value) {
   if (code == KEY_VOLUMEDOWN) voldown = value != 0;
   if (volup && voldown) { if (!both_since) both_since = now_ms(); }
   else both_since = 0;
-  if (!buttons_mode || value != 1) return 1;
+  if (!buttons_mode || value != 1 || seat_active()) return 1;
   dirty = 1;
   if (!menu_open) { if (code == KEY_POWER) menu_open = 1; return 1; }
   if (code == KEY_VOLUMEUP) menu_at = (menu_at + ITEMS - 1) % ITEMS;
@@ -252,7 +298,8 @@ static void read_input(int i) {
     return;
   }
   for (int j = 0; j < n / (ssize_t)sizeof *ev; j++)
-    if (ev[j].type == EV_KEY && !button(ev[j].code, ev[j].value) && dev[i].keyboard)
+    if (ev[j].type == EV_KEY && !button(ev[j].code, ev[j].value) && dev[i].keyboard &&
+        !seat_active())
       key(ev[j].code, ev[j].value);
 }
 
@@ -285,6 +332,8 @@ static pid_t start_shell(void) {
   signal(SIGHUP, SIG_DFL); signal(SIGPIPE, SIG_DFL);
   setenv("TERM", "xterm-256color", 1);
   setenv("HOME", "/data/adb/still-linux/root", 0);
+  setenv("SEATD_SOCK", SEAT_SOCK, 1);
+  setenv("LIBSEAT_BACKEND", "seatd", 1);
   if (chdir(getenv("HOME"))) {}
   execl(sh, sh, "-i", (char *)NULL);
   _exit(127);
@@ -330,23 +379,35 @@ int tty_main(int argc, char **argv) {
     raw = !tcsetattr(0, TCSANOW, &t);
   }
 
+  /* a stolen screen is Android's own handle: never lend that out */
+  if (!composer) {
+    mkdir(SEAT_DIR, 0755);
+    if (seat_listen(SEAT_SOCK, &seat_ops)) perror("seat: cannot listen");
+  }
+
   long end = seconds > 0 ? now_ms() + seconds * 1000 : 0, scanned = -5000, drawn = 0;
   int ssh_alive = use_ssh;
   while (shell > 0 && !quit) {
     long now = now_ms();
     if (end && now >= end) break;
-    if (both_since && now - both_since >= 2000) break;
+    if (both_since && now - both_since >= 2000) {
+      if (!seat_active()) break;
+      seat_evict(); /* first hold: back to the tty. Hold again to quit. */
+      both_since = 0;
+    }
     /* if Android restarted the composer, give the screen back to it */
     if (composer && kill(composer, 0)) break;
     if (now - scanned >= 2000) { scan_input(use_keys); scanned = now; }
-    if (dirty && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
+    if (dirty && !seat_active() && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
 
-    struct pollfd p[2 + MAXDEV];
+    struct pollfd p[4 + MAXDEV];
     p[0] = (struct pollfd){master, POLLIN, 0};
     p[1] = (struct pollfd){ssh_alive ? 0 : -1, POLLIN, 0};
     for (int i = 0; i < ndev; i++) p[2 + i] = (struct pollfd){dev[i].fd, POLLIN, 0};
-    int count = ndev;
-    if (poll(p, 2 + count, dirty ? 30 : 200) < 0) continue;
+    int count = ndev, seat[2];
+    seat_pollfds(seat);
+    for (int i = 0; i < 2; i++) p[2 + count + i] = (struct pollfd){seat[i], POLLIN, 0};
+    if (poll(p, 4 + count, dirty && !seat_active() ? 30 : 200) < 0) continue;
     char buf[4096];
     if (p[0].revents) {
       ssize_t n = read(master, buf, sizeof buf);
@@ -368,8 +429,10 @@ int tty_main(int argc, char **argv) {
     }
     for (int i = count - 1; i >= 0; i--)
       if (p[2 + i].revents) read_input(i);
+    if (p[2 + count].revents || p[3 + count].revents) seat_handle();
   }
 
+  seat_close(); /* before Android needs the screen back */
   if (raw) tcsetattr(0, TCSANOW, &saved);
   for (int i = 0; i < ndev; i++) close(dev[i].fd);
   if (shell > 0) { kill(-shell, SIGHUP); close(master); waitpid(shell, NULL, WNOHANG); }

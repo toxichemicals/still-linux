@@ -100,7 +100,9 @@ svc=$(composer)
 # Stop everything first: "start" does nothing to a half-dead framework that
 # Android restarted on its own, which leaves the boot animation looping.
 fresh="setprop ctl.stop zygote; setprop ctl.stop surfaceflinger; setprop ctl.stop $svc; sleep 2; setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote"
-android_back="$fresh; echo still-linux-drm > /sys/power/wake_unlock"
+# a compositor we lent the screen to must be gone before Android can have it
+unseat="p=\$(cat /dev/still-linux/seatd.sock.client 2>/dev/null); [ -z \"\$p\" ] || kill -9 \$p"
+android_back="$unseat; $fresh; echo still-linux-drm > /sys/power/wake_unlock"
 restore() { eval "$android_back"; }
 echo "$SL_STAMP" > "$LOGDIR/unfinished" # removed when the run ends
 echo still-linux-drm > /sys/power/wake_lock
@@ -108,7 +110,7 @@ echo still-linux-drm > /sys/power/wake_lock
 # The tty may run forever, so watch this script instead of the clock.
 watch() { # watch MAXSECONDS(0: none) COMMANDS
   : > "$ARMED"
-  setsid sh -c "n=0; while kill -0 $$ 2>/dev/null && { [ $1 = 0 ] || [ \$n -lt $1 ]; }; do sleep 2; n=\$((n + 2)); done; [ -e $ARMED ] || exit 0; echo 'backup watchdog fired' >> $SL_STAMP; pkill -9 sl-drm-bin; $2; rm -f $ARMED; rmdir $LOCK" > /dev/null 2>&1 < /dev/null 3>&- &
+  SL_AFTER=$2 setsid sh -c "n=0; while kill -0 $$ 2>/dev/null && { [ $1 = 0 ] || [ \$n -lt $1 ]; }; do sleep 2; n=\$((n + 2)); done; [ -e $ARMED ] || exit 0; echo 'backup watchdog fired' >> $SL_STAMP; pkill -9 sl-drm-bin; eval \"\$SL_AFTER\"; rm -f $ARMED; rmdir $LOCK" > /dev/null 2>&1 < /dev/null 3>&- &
 }
 run_tty() { # run_tty [composer pid]
   if [ -n "$attached" ]; then "$BIN" tty "$input" "$secs" "$@" >&3; else "$BIN" tty "$input" "$secs" "$@"; fi
