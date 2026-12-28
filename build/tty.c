@@ -73,8 +73,7 @@ static int glyph(uint32_t c) { /* index into font[], or -1 */
 }
 
 /* span is 2 for a character that takes two cells */
-static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg, int span) {
-  int x0 = SIDE + col * CW, y0 = TOP + row * CH;
+static void blit(int x0, int y0, uint32_t c, uint32_t fg, uint32_t bg, int span) {
   int g = c && c != ' ' ? glyph(c) : -1;
   int ink = g < 0 ? 0 : (font[g].wide ? 2 : 1) * FONT_W; /* columns the glyph has */
   for (int y = 0; y < CH; y++) {
@@ -85,14 +84,18 @@ static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg, in
   }
 }
 
+static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg, int span) {
+  blit(SIDE + col * CW, TOP + row * CH, c, fg, bg, span);
+}
+
 static uint32_t rgb(VTermColor c) {
   vterm_screen_convert_color_to_rgb(screen, &c);
   return c.rgb.red << 16 | c.rgb.green << 8 | c.rgb.blue;
 }
 
 /* The menu driven by the phone's buttons. Power opens it in every mode. */
-enum { CLOSE, TYPE, KILL, EXIT, REBOOT, POWEROFF };
-static const struct { const char *label; int action; const char *input; } menu[] = {
+enum { CLOSE, TYPE, KILL, OSK, EXIT, REBOOT, POWEROFF };
+static struct { const char *label; int action; const char *input; } menu[] = {
   {"Close menu", CLOSE, NULL},
   {"Show system (uname -a)", TYPE, "uname -a\n"},
   {"Show date", TYPE, "date\n"},
@@ -104,17 +107,19 @@ static const struct { const char *label; int action; const char *input; } menu[]
   {"Press Ctrl-C", TYPE, "\003"},
   {"Clear screen", TYPE, "clear\n"},
   {"Kill compositor", KILL, NULL},
+  {"Enable onscreen keyboard", OSK, NULL},
   {"Bail out of TTY", EXIT, NULL},
   {"Reboot", REBOOT, NULL},
   {"Power off", POWEROFF, NULL},
 };
 #define ITEMS (int)(sizeof menu / sizeof *menu)
-static int menu_open, menu_at, confirm;
+static int menu_open, menu_at, confirm, osk_on;
 
 /* While a compositor runs, typing into the hidden shell is no use. */
 static int shown(int i) {
   if (menu[i].action == TYPE) return !seat_active();
   if (menu[i].action == KILL) return seat_active();
+  if (menu[i].action == OSK) return !seat_active();
   return 1;
 }
 
@@ -122,6 +127,68 @@ static void draw_text(int row, const char *s, uint32_t fg, uint32_t bg) {
   int col = 0;
   for (; *s && col < cols; s++, col++) draw_char(col, row, (unsigned char)*s, fg, bg, 1);
   for (; col < cols; col++) draw_char(col, row, ' ', fg, bg, 1);
+}
+
+/* ---- onscreen keyboard: layout and drawing ---- */
+
+#define OSK_ROWS 6
+#define OSK_KEY_H (k.h / 18)
+#define OSK_Y (k.h - BOTTOM - OSK_ROWS * OSK_KEY_H)
+
+/* keys are separated by spaces */
+static const char *const layers[2][OSK_ROWS] = {
+  {"Esc Tab Ctrl Alt Left Down Up Right", "1 2 3 4 5 6 7 8 9 0", "q w e r t y u i o p",
+   "a s d f g h j k l", "Shift z x c v b n m Bksp", "?123 , Space . Enter"},
+  {"Esc Tab Ctrl Alt Left Down Up Right", "! @ # $ % ^ & * ( )", "~ ` - _ = + [ ] { }",
+   "| \\ ; : ' \" < > ? /", "Shift z x c v b n m Bksp", "abc , Space . Enter"},
+};
+static struct { char label[6]; int x, y, w, held; } keys[64];
+static int nkeys, layer, shift, ctrl, alt; /* shift: 1 next key, 2 locked */
+
+static int tenths(const char *l) { /* width of a key */
+  if (!strcmp(l, "Space")) return 45;
+  if (!strcmp(l, "Enter")) return 20;
+  if (!strcmp(l, "Shift") || !strcmp(l, "Bksp") || !strcmp(l, "?123") || !strcmp(l, "abc")) return 15;
+  return 10;
+}
+
+static void build_keys(void) {
+  nkeys = 0;
+  for (int row = 0; row < OSK_ROWS; row++) {
+    char line[64], *save;
+    int total = 0, at = 0, first = nkeys;
+    snprintf(line, sizeof line, "%s", layers[layer][row]);
+    for (char *l = strtok_r(line, " ", &save); l; l = strtok_r(NULL, " ", &save), nkeys++) {
+      snprintf(keys[nkeys].label, sizeof keys[nkeys].label, "%s", l);
+      keys[nkeys].held = 0;
+      total += tenths(l);
+    }
+    for (int i = first; i < nkeys; i++) {
+      int w = tenths(keys[i].label);
+      keys[i].x = SIDE + (k.w - 2 * SIDE) * at / total;
+      keys[i].w = (k.w - 2 * SIDE) * (at + w) / total - (keys[i].x - SIDE);
+      keys[i].y = OSK_Y + row * OSK_KEY_H;
+      at += w;
+    }
+  }
+}
+
+static void draw_keys(void) {
+  for (int i = 0; i < nkeys; i++) {
+    const char *l = keys[i].label;
+    int on = keys[i].held || (shift && !strcmp(l, "Shift")) || (ctrl && !strcmp(l, "Ctrl")) ||
+             (alt && !strcmp(l, "Alt"));
+    uint32_t bg = on ? 0x00b894 : 0x303030;
+    for (int y = keys[i].y + 3; y < keys[i].y + OSK_KEY_H - 3; y++)
+      for (int x = keys[i].x + 3; x < keys[i].x + keys[i].w - 3; x++)
+        k.px[(size_t)y * k.stride + x] = bg;
+    int len = strlen(l), x = keys[i].x + (keys[i].w - len * CW) / 2;
+    for (int j = 0; j < len; j++) {
+      char c = l[j];
+      if (shift && len == 1 && c >= 'a' && c <= 'z') c -= 32;
+      blit(x + j * CW, keys[i].y + (OSK_KEY_H - CH) / 2, c, 0xffffff, bg, 1);
+    }
+  }
 }
 
 static void redraw(void) {
@@ -138,7 +205,8 @@ static void redraw(void) {
                 cell.width == 2 && col + 1 < cols ? 2 : 1);
     }
   /* in the bottom margin, so it covers none of the terminal */
-  draw_text(rows, "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
+  if (osk_on) draw_keys();
+  else draw_text(rows, "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
   if (menu_open) {
     draw_text(0, " Volume: move    Power: select", 0, 0x00b894);
     for (int i = 0, row = 1; i < ITEMS; i++) {
@@ -165,7 +233,13 @@ static void reply(const char *s, size_t n, void *u) { (void)u; if (!mute) send_p
 
 /* ---- input devices ---- */
 
-static struct { int fd, num, keyboard; } dev[MAXDEV];
+#define FINGERS 10
+struct finger { int x, y, fresh, key; }; /* key: index + 1 of the key held */
+static struct {
+  int fd, num, keyboard;
+  int touch, slots, slot, xmin, xmax, ymin, ymax;
+  struct finger finger[FINGERS];
+} dev[MAXDEV];
 static int ndev;
 
 static int has(const unsigned long *bits, int code) {
@@ -186,15 +260,144 @@ static void scan_input(int want_keyboard) {
     ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits);
     int keyboard = has(bits, KEY_A) && has(bits, KEY_ENTER);
     int button = has(bits, KEY_VOLUMEUP) || has(bits, KEY_VOLUMEDOWN) || has(bits, KEY_POWER);
-    if (!button && !(keyboard && want_keyboard)) { close(fd); continue; }
+    unsigned long axes[ABS_CNT / (8 * sizeof(long)) + 1] = {0};
+    unsigned long props[INPUT_PROP_CNT / (8 * sizeof(long)) + 1] = {0};
+    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof axes), axes);
+    ioctl(fd, EVIOCGPROP(sizeof props), props);
+    int touch = has(axes, ABS_MT_POSITION_X) && !has(props, INPUT_PROP_POINTER);
+    if (!button && !touch && !(keyboard && want_keyboard)) { close(fd); continue; }
     /* Android must not react to these too. A compositor owns the keyboard. */
-    if (!(seat_active() && keyboard)) ioctl(fd, EVIOCGRAB, 1);
+    /* a touchscreen is only ours while the onscreen keyboard is showing */
+    if (touch ? osk_on && !seat_active() : !(seat_active() && keyboard)) ioctl(fd, EVIOCGRAB, 1);
+    memset(&dev[ndev], 0, sizeof dev[ndev]);
+    if (touch) {
+      struct input_absinfo x = {0}, y = {0}, slot = {0};
+      ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &x);
+      ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &y);
+      dev[ndev].touch = 1;
+      dev[ndev].xmin = x.minimum; dev[ndev].xmax = x.maximum;
+      dev[ndev].ymin = y.minimum; dev[ndev].ymax = y.maximum;
+      dev[ndev].slots = has(axes, ABS_MT_SLOT) && !ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot);
+      dev[ndev].slot = slot.value;
+    }
     dev[ndev].fd = fd; dev[ndev].num = n; dev[ndev].keyboard = keyboard && want_keyboard;
     char name[64] = "?";
     ioctl(fd, EVIOCGNAME(sizeof name), name);
-    fprintf(stderr, "input: %s (%s)\n", name, dev[ndev].keyboard ? "keyboard" : "buttons");
+    fprintf(stderr, "input: %s (%s)\n", name, dev[ndev].keyboard ? "keyboard" : touch ? "touch" : "buttons");
     ndev++;
   }
+}
+
+/* ---- onscreen keyboard: typing ---- */
+
+static int repeat_key; /* index + 1 of a held key that repeats */
+static long repeat_at;
+
+static void type_key(const char *l) {
+  VTermModifier mod = (shift ? VTERM_MOD_SHIFT : 0) | (ctrl ? VTERM_MOD_CTRL : 0) |
+                      (alt ? VTERM_MOD_ALT : 0);
+  if (!strcmp(l, "Shift")) { shift = (shift + 1) % 3; return; }
+  if (!strcmp(l, "Ctrl")) { ctrl = !ctrl; return; }
+  if (!strcmp(l, "Alt")) { alt = !alt; return; }
+  if (!strcmp(l, "?123") || !strcmp(l, "abc")) { layer = !layer; build_keys(); return; }
+  if (!strcmp(l, "Up")) vterm_keyboard_key(vt, VTERM_KEY_UP, mod);
+  else if (!strcmp(l, "Down")) vterm_keyboard_key(vt, VTERM_KEY_DOWN, mod);
+  else if (!strcmp(l, "Left")) vterm_keyboard_key(vt, VTERM_KEY_LEFT, mod);
+  else if (!strcmp(l, "Right")) vterm_keyboard_key(vt, VTERM_KEY_RIGHT, mod);
+  else {
+    char c = !strcmp(l, "Esc") ? 27 : !strcmp(l, "Tab") ? '\t' : !strcmp(l, "Enter") ? '\r' :
+             !strcmp(l, "Bksp") ? 127 : !strcmp(l, "Space") ? ' ' : l[0];
+    if (shift && c >= 'a' && c <= 'z') c -= 32;
+    if (ctrl) c &= 0x1f;
+    if (alt) send_pty("\033", 1);
+    send_pty(&c, 1);
+  }
+  if (shift == 1) shift = 0;
+  ctrl = alt = 0;
+}
+
+static void release_keys(void) {
+  repeat_key = 0;
+  for (int i = 0; i < nkeys; i++) keys[i].held = 0;
+  for (int i = 0; i < ndev; i++)
+    for (int f = 0; f < FINGERS; f++) dev[i].finger[f].key = dev[i].finger[f].fresh = 0;
+  dirty = 1;
+}
+
+static void lift(struct finger *f) {
+  if (f->key && f->key <= nkeys) {
+    keys[f->key - 1].held = 0;
+    if (repeat_key == f->key) repeat_key = 0;
+    dirty = 1;
+  }
+  f->key = f->fresh = 0;
+}
+
+static void press(struct finger *f, int x, int y) {
+  for (int i = 0; i < nkeys; i++) {
+    if (x < keys[i].x || x >= keys[i].x + keys[i].w || y < keys[i].y || y >= keys[i].y + OSK_KEY_H)
+      continue;
+    char l[sizeof keys[i].label];
+    strcpy(l, keys[i].label);
+    keys[i].held = 1;
+    f->key = i + 1;
+    if (!strcmp(l, "Bksp") || !strcmp(l, "Up") || !strcmp(l, "Down") || !strcmp(l, "Left") ||
+        !strcmp(l, "Right")) {
+      repeat_key = i + 1;
+      repeat_at = now_ms() + 400;
+    }
+    type_key(l);
+    dirty = 1;
+    return;
+  }
+}
+
+static void touch_input(int i, const struct input_event *e) {
+  int s = dev[i].slots ? dev[i].slot : 0;
+  if (e->type == EV_ABS && e->code == ABS_MT_SLOT) { dev[i].slot = e->value; return; }
+  if (s < 0 || s >= FINGERS) return;
+  struct finger *f = &dev[i].finger[s];
+  if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X) f->x = e->value;
+  else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_Y) f->y = e->value;
+  else if ((dev[i].slots && e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID) ||
+           (!dev[i].slots && e->type == EV_KEY && e->code == BTN_TOUCH)) {
+    lift(f);
+    f->fresh = dev[i].slots ? e->value >= 0 : e->value;
+  } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+    for (int n = 0; n < FINGERS; n++) { /* the position is complete now */
+      struct finger *g = &dev[i].finger[n];
+      if (!g->fresh) continue;
+      g->fresh = 0;
+      if (dev[i].xmax > dev[i].xmin && dev[i].ymax > dev[i].ymin)
+        press(g, (long)(g->x - dev[i].xmin) * k.w / (dev[i].xmax - dev[i].xmin + 1),
+              (long)(g->y - dev[i].ymin) * k.h / (dev[i].ymax - dev[i].ymin + 1));
+    }
+  }
+}
+
+static void grab_touch(int on) {
+  for (int i = 0; i < ndev; i++)
+    if (dev[i].touch) ioctl(dev[i].fd, EVIOCGRAB, on);
+  release_keys();
+}
+
+/* the terminal shrinks to make room for the keys */
+static void set_osk(int on) {
+  osk_on = on;
+  shift = ctrl = alt = layer = 0;
+  if (on) build_keys();
+  grab_touch(on);
+  rows = (k.h - TOP - BOTTOM - (on ? OSK_ROWS * OSK_KEY_H : 0)) / CH;
+  vterm_set_size(vt, rows, cols);
+  vterm_screen_flush_damage(screen);
+  vterm_state_get_cursorpos(vterm_obtain_state(vt), &cursor);
+  struct winsize size = {.ws_row = rows, .ws_col = cols};
+  ioctl(master, TIOCSWINSZ, &size);
+  memset(k.px, 0, (size_t)k.stride * k.h * 4);
+  for (int i = 0; i < ITEMS; i++)
+    if (menu[i].action == OSK)
+      menu[i].label = on ? "Disable onscreen keyboard" : "Enable onscreen keyboard";
+  dirty = 1;
 }
 
 /* ---- lending the screen to a compositor ---- */
@@ -207,12 +410,14 @@ static void seat_acquire(void) {
   fprintf(stderr, "seat: a program asked for the screen\n");
   menu_open = 0;
   grab_keyboards(0);
+  if (osk_on) grab_touch(0);
   kms_pause();
 }
 static void seat_release(void) {
   fprintf(stderr, "seat: screen returned\n");
   if (kms_resume(&k)) quit = 1; /* cannot draw: end, so Android comes back */
   grab_keyboards(1);
+  if (osk_on) grab_touch(1);
   menu_open = 0;
   dirty = 1;
 }
@@ -296,6 +501,7 @@ static void show_menu(void) {
     grab_keyboards(1);
     if (kms_resume(&k)) quit = 1;
   }
+  release_keys();
   menu_open = 1;
   menu_at = confirm = 0;
   dirty = 1;
@@ -325,6 +531,7 @@ static void select_item(void) {
     case CLOSE: hide_menu(); break;
     case TYPE: send_str(menu[menu_at].input); hide_menu(); break;
     case KILL: seat_evict(); break;
+    case OSK: hide_menu(); set_osk(!osk_on); break;
     case EXIT: quit = 1; break;
     case REBOOT: reboot_phone(NULL); hide_menu(); break;
     case POWEROFF: reboot_phone("-p"); hide_menu(); break;
@@ -365,10 +572,14 @@ static void read_input(int i) {
     lshift = rshift = lctrl = rctrl = lalt = ralt = 0;
     return;
   }
-  for (int j = 0; j < n / (ssize_t)sizeof *ev; j++)
+  for (int j = 0; j < n / (ssize_t)sizeof *ev; j++) {
+    if (dev[i].touch && osk_on && !menu_open && !seat_active()) touch_input(i, &ev[j]);
+    else if (dev[i].touch && ev[j].type == EV_ABS && ev[j].code == ABS_MT_SLOT)
+      dev[i].slot = ev[j].value; /* stay in step while not typing */
     if (ev[j].type == EV_KEY && !button(ev[j].code, ev[j].value) && dev[i].keyboard &&
         !seat_active())
       key(ev[j].code, ev[j].value);
+  }
 }
 
 /* copy output to the SSH terminal, giving up if it stops reading */
@@ -465,6 +676,11 @@ int tty_main(int argc, char **argv) {
     }
     /* if Android restarted the composer, give the screen back to it */
     if (composer && kill(composer, 0)) break;
+    if (repeat_key && now >= repeat_at) {
+      type_key(keys[repeat_key - 1].label);
+      repeat_at = now + 80;
+      dirty = 1;
+    }
     if (now - scanned >= 2000) { scan_input(use_keys); scanned = now; }
     if (dirty && (!seat_active() || menu_open) && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
 
@@ -475,7 +691,7 @@ int tty_main(int argc, char **argv) {
     int count = ndev, seat[2];
     seat_pollfds(seat);
     for (int i = 0; i < 2; i++) p[2 + count + i] = (struct pollfd){seat[i], POLLIN, 0};
-    if (poll(p, 4 + count, dirty && (!seat_active() || menu_open) ? 30 : 200) < 0) continue;
+    if (poll(p, 4 + count, dirty && (!seat_active() || menu_open) ? 30 : repeat_key ? 40 : 200) < 0) continue;
     char buf[4096];
     if (p[0].revents) {
       ssize_t n = read(master, buf, sizeof buf);

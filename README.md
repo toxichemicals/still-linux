@@ -83,7 +83,9 @@ For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's scri
 
 #### Button menu
 
-In every input mode, press Power for the menu. Volume keys move and Power selects. It has a few shell commands, **Bail out of TTY**, **Reboot** and **Power off**; the last three ask for a second press. If a compositor has the screen, it is paused while the menu is up, and the shell commands are replaced by **Kill compositor**.
+In every input mode, press Power for the menu. Volume keys move and Power selects. It has a few shell commands, **Enable onscreen keyboard**, **Bail out of TTY**, **Reboot** and **Power off**; the last three ask for a second press. If a compositor has the screen, it is paused while the menu is up, and the shell commands are replaced by **Kill compositor**.
+
+The onscreen keyboard types into the tty by touch in any input mode. It has Esc, Tab, Ctrl, Alt, arrows and a symbols page. Shift applies to one letter; tap it twice to lock it. The terminal shrinks while it is showing.
 
 - The time limit is optional. Without one the tty runs until you type `exit`.
 - **Holding both volume keys for 2 seconds always quits.**
