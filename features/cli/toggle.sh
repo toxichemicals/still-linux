@@ -27,5 +27,10 @@ remove() {
 
 case "$1" in
   sync) if [ -f "$FLAG" ]; then add; fi ;;
-  *) if [ -f "$FLAG" ]; then rm "$FLAG"; remove; else : > "$FLAG"; add; fi ;;
+  *)
+    if [ -f "$FLAG" ]; then act=remove; rm "$FLAG"; else act=add; : > "$FLAG"; fi
+    $act
+    # a pending update replaces the module folder at reboot, so change it too
+    NEXT=/data/adb/modules_update/still-linux
+    if [ -d "$NEXT/features/cli" ]; then MODDIR=$NEXT SRC=$NEXT/features/cli/sl-ctl; $act >/dev/null; fi ;;
 esac
