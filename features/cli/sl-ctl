@@ -6,10 +6,14 @@ usage() {
   echo "       sl-ctl drm probe|take|steal|log [seconds]"
   echo "       sl-ctl drm tty take|steal keys|ssh|both|buttons [seconds]"
   echo "       sl-ctl distro list|install|use|enter|run|stop|remove [...]"
+  echo "       sl-ctl distro-tty-auto-enter [on|off]"
   exit 1
 }
-case "$1" in ssh|drm|distro) CTL=$FEATURES/$1/ctl.sh ;; *) usage ;; esac
-shift
+case "$1" in
+  ssh|drm|distro) CTL=$FEATURES/$1/ctl.sh; shift ;;
+  distro-tty-auto-enter) CTL=$FEATURES/distro/ctl.sh; shift; set -- tty-auto-enter "$@" ;;
+  *) usage ;;
+esac
 if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$CTL" "$@"; fi
 # arguments end up in a root command line, so allow plain words only
 for a in "$@"; do

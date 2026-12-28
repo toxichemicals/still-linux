@@ -37,7 +37,7 @@ Off by default; turn it on from the Action menu. The system command appears afte
 Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 
     sl-ctl distro install debian     # or arch, alpine
-    sl-ctl distro use debian         # default for sl-sh and the tty
+    sl-ctl distro use debian         # default for sl-sh
     sl-sh                            # enter the default
     sl-sh arch                       # enter another
     sl-ctl distro run debian apt update
@@ -45,7 +45,7 @@ Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 
 `sl-sh` comes with `sl-ctl`; without it, use `sl-ctl distro enter`. Over SSH, `ssh -t root@PHONE_IP sl-sh` goes straight in.
 
-- The tty opens in the default distro. If it cannot start, you get Android's shell.
+- The tty opens Android's shell; run `sl-sh` there to enter a distro. `sl-ctl distro-tty-auto-enter on` makes it open in the default distro instead (off by default). If the distro cannot start, you still get Android's shell.
 - Each running distro has its own mount namespace, shared by all its shells. `stop` kills everything in it.
 - Shared storage is at `/sdcard`. Deleting files there deletes your real files.
 - Processes and network are shared with Android. There is no systemd.

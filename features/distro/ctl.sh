@@ -14,10 +14,11 @@ usage() {
   cat <<'USAGE'
 usage: sl-ctl distro list
        sl-ctl distro install debian|arch|alpine [name]
-       sl-ctl distro use NAME          default for sl-sh and the tty
+       sl-ctl distro use NAME          default for sl-sh
        sl-ctl distro enter [name]      same as sl-sh [name]
        sl-ctl distro run NAME CMD...
        sl-ctl distro stop|remove NAME
+       sl-ctl distro-tty-auto-enter [on|off]   tty opens in the default distro
 USAGE
   exit 1
 }
@@ -143,6 +144,14 @@ cmd=$1
 shift
 [ "$(id -u)" = 0 ] || die "needs root"
 case "$cmd" in
+  tty-auto-enter)
+    case "$1" in
+      on) mkdir -p "$DATA"; echo on > "$DATA/distro-tty-auto-enter" ;;
+      off) mkdir -p "$DATA"; echo off > "$DATA/distro-tty-auto-enter" ;;
+      '') ;;
+      *) die "usage: sl-ctl distro-tty-auto-enter [on|off]" ;;
+    esac
+    echo "distro-tty-auto-enter: $(cat "$DATA/distro-tty-auto-enter" 2>/dev/null || echo off)" ;;
   list)
     d=$(default) found=
     for r in "$ROOTS"/*; do
