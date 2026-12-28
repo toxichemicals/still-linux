@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # sl-drm [probe|take|steal] [seconds]. No argument means take. Never run at boot.
+# sl-drm tty take|steal keys|ssh|both|buttons [seconds]
 DIR=$(cd "${0%/*}" && pwd)
 BIN=$DIR/bin/sl-drm-bin
 # written here first; publish.sh copies them to /storage/emulated/0/sl-drm
@@ -8,17 +9,33 @@ LATEST=$LOGDIR/latest-log.txt
 # one takeover at a time; /dev is emptied by a reboot
 LOCK=/dev/still-linux-drm
 mode=${1:-take}
-secs=${2:-10}
-case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
-[ "$secs" -ge 1 ] && [ "$secs" -le 60 ] || { echo "seconds: 1 to 60"; exit 1; }
+usage() {
+  echo "usage: sl-drm [probe|take|steal|log] [seconds]"
+  echo "       sl-drm tty take|steal keys|ssh|both|buttons [seconds]"
+  exit 1
+}
+attached= # set when the run needs this SSH terminal
+if [ "$mode" = tty ]; then
+  how=$2 input=$3 secs=${4:-0} # 0: no time limit
+  case "$how" in take|steal) ;; *) usage ;; esac
+  case "$input" in keys|buttons) ;; ssh|both) attached=1 ;; *) usage ;; esac
+  case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
+  [ -z "$attached" ] || [ -t 0 ] || { echo "$input input needs a terminal (use an SSH shell)"; exit 1; }
+  what="tty $how $input"
+else
+  how=$mode what=$mode secs=${2:-10}
+  case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
+  [ "$secs" -ge 1 ] && [ "$secs" -le 60 ] || { echo "seconds: 1 to 60"; exit 1; }
+fi
 [ "$(getprop sys.boot_completed)" = 1 ] || { echo "refusing: Android has not finished booting"; exit 1; }
 new_log() {
   mkdir -p "$LOGDIR"
   STAMP=$LOGDIR/$(date +%Y%m%d-%H%M%S).log
   : > "$STAMP"
+  rm -f "$LATEST" # may be a hard link to an older log
   : > "$LATEST"
 }
-header() { echo "$(date) sl-drm $mode ${secs}s on $(getprop ro.product.model), Android $(getprop ro.build.version.release), kernel $(uname -r)"; }
+header() { echo "$(date) sl-drm $what ${secs}s on $(getprop ro.product.model), Android $(getprop ro.build.version.release), kernel $(uname -r)"; }
 composer() { getprop | sed -n 's/^\[init\.svc\.\(.*composer[^]]*\)\]: \[running\]$/\1/p' | head -n 1; }
 
 case "$mode" in
@@ -30,23 +47,34 @@ case "$mode" in
     sh "$DIR/publish.sh" now
     exit 0 ;;
   log) exec cat "$LATEST" ;;
-  take|steal) ;;
-  *) echo "usage: sl-drm [probe|take|steal|log] [seconds]"; exit 1 ;;
+  take|steal|tty) ;;
+  *) usage ;;
 esac
 
-if [ -z "$SL_DETACHED" ]; then
+if [ -n "$attached" ]; then
+  mkdir "$LOCK" 2>/dev/null || { echo "a takeover is already running"; exit 1; }
+  new_log
+  SL_STAMP=$STAMP
+  echo "tty starting. Log: $STAMP"
+  [ "$how" = take ] && echo "Quitting soft reboots the phone, which ends this SSH session."
+  # keep going if the SSH connection drops, so Android still gets restored
+  trap '' HUP PIPE
+  exec 3>&1 >> "$STAMP" 2>&1 # our messages go to the log, the tty to fd 3
+  ln -f "$STAMP" "$LATEST"
+elif [ -z "$SL_DETACHED" ]; then
   mkdir "$LOCK" 2>/dev/null || { echo "a takeover is already running"; exit 1; }
   new_log
   # detach: the calling app or shell may die along with the screen
-  echo "$mode for ${secs}s starting; Android is restored after. Log: $LATEST"
-  SL_DETACHED=1 SL_STAMP=$STAMP setsid sh -c 'sh "$0" "$1" "$2" 2>&1 | tee -a "$3" >> "$4"' \
-    "$DIR/ctl.sh" "$mode" "$secs" "$STAMP" "$LATEST" > /dev/null 2>&1 < /dev/null &
+  echo "$what for ${secs}s (0: no limit) starting. Log: $LATEST"
+  trap '' HUP # do not die with the terminal before setsid has run
+  SL_DETACHED=1 SL_STAMP=$STAMP setsid sh -c 'log=$1 latest=$2; shift 2; sh "$@" 2>&1 | tee -a "$log" >> "$latest"' \
+    sl-drm "$STAMP" "$LATEST" "$DIR/ctl.sh" "$@" > /dev/null 2>&1 < /dev/null &
   exit 0
 fi
 
 header
 # flush every second, so the log is on disk if the phone crashes or reboots
-(while [ -d "$LOCK" ]; do sync; sleep 1; done) > /dev/null 2>&1 &
+(while [ -d "$LOCK" ]; do sync; sleep 1; done) > /dev/null 2>&1 3>&- &
 # Each run arms its own backup timer and disarms it after restoring, so an old
 # timer cannot touch a later run. rmdir fails while armed, which keeps the lock
 # until the timer has done its job.
@@ -69,13 +97,25 @@ restore() {
 echo "$SL_STAMP" > "$LOGDIR/unfinished" # removed when the run ends
 echo still-linux-drm > /sys/power/wake_lock
 
-if [ "$mode" = take ]; then
+# The tty may run forever, so watch this script instead of the clock.
+watch() { # watch MAXSECONDS(0: none) COMMANDS
+  : > "$ARMED"
+  setsid sh -c "n=0; while kill -0 $$ 2>/dev/null && { [ $1 = 0 ] || [ \$n -lt $1 ]; }; do sleep 2; n=\$((n + 2)); done; [ -e $ARMED ] || exit 0; echo 'backup watchdog fired' >> $SL_STAMP; pkill -9 sl-drm-bin; $2; rm -f $ARMED; rmdir $LOCK" > /dev/null 2>&1 < /dev/null 3>&- &
+}
+run_tty() { # run_tty [composer pid]
+  if [ -n "$attached" ]; then "$BIN" tty "$input" "$secs" "$@" >&3; else "$BIN" tty "$input" "$secs" "$@"; fi
+  echo "exit $?"
+}
+android_back="setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote; echo still-linux-drm > /sys/power/wake_unlock"
+limit=0; [ "$secs" = 0 ] || limit=$((secs + 30))
+
+if [ "$how" = take ]; then
   # backup restore in case this script dies
-  arm $((secs + 30)) "setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote; echo still-linux-drm > /sys/power/wake_unlock"
+  if [ "$mode" = tty ]; then watch "$limit" "$android_back"; else arm $((secs + 30)) "$android_back"; fi
   sync
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
-  "$BIN" fill "$secs"; echo "exit $?"
+  if [ "$mode" = tty ]; then run_tty; else "$BIN" fill "$secs"; echo "exit $?"; fi
   kernel_log
   restore
   disarm
@@ -84,9 +124,10 @@ else
   [ -n "$pid" ] || pid=$(pidof "$svc")
   [ -n "$pid" ] || { echo "could not find the pid of $svc"; restore; rm -f "$LOGDIR/unfinished"; exit 1; }
   # if this script dies, the composer must not stay frozen
-  arm $((secs + 15)) "kill -CONT $pid; echo still-linux-drm > /sys/power/wake_unlock"
+  thaw="kill -CONT $pid; echo still-linux-drm > /sys/power/wake_unlock"
+  if [ "$mode" = tty ]; then watch "$limit" "$thaw"; else arm $((secs + 15)) "$thaw"; fi
   sync
-  "$BIN" steal "$pid" "$secs"; echo "exit $?"
+  if [ "$mode" = tty ]; then run_tty "$pid"; else "$BIN" steal "$pid" "$secs"; echo "exit $?"; fi
   kill -CONT "$pid"
   # no composer restart: that soft reboots the phone
   kernel_log
@@ -95,4 +136,5 @@ else
 fi
 rm -f "$LOGDIR/unfinished"
 echo done
-setsid sh "$DIR/publish.sh" later > /dev/null 2>&1 < /dev/null &
+[ -z "$attached" ] || cp "$STAMP" "$LATEST" 2>/dev/null
+setsid sh "$DIR/publish.sh" later > /dev/null 2>&1 < /dev/null 3>&- &

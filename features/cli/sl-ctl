@@ -4,6 +4,7 @@ FEATURES=/data/adb/modules/still-linux/features
 usage() {
   echo "usage: sl-ctl ssh start|stop|status|boot|login|passwd|port [number]"
   echo "       sl-ctl drm probe|take|steal|log [seconds]"
+  echo "       sl-ctl drm tty take|steal keys|ssh|both|buttons [seconds]"
   exit 1
 }
 case "$1" in ssh|drm) CTL=$FEATURES/$1/ctl.sh ;; *) usage ;; esac

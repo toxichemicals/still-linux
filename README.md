@@ -2,7 +2,7 @@
 
 It's a phone, but it's still Linux. A Magisk module for aarch64 Android.
 
-**Status:** early. SSH at boot, the `sl-ctl` command, and experimental direct screen access (`sl-drm`). Untested on real hardware.
+**Status:** early. SSH at boot, the `sl-ctl` command, and experimental direct screen access (`sl-drm`). `probe`, `take` and `steal` have run on a moto g stylus 2025 (Android 16); the tty is untested on hardware.
 
 ## Install
 
@@ -22,6 +22,7 @@ Off by default; turn it on from the Action menu. The system command appears afte
 
     sl-ctl ssh start|stop|status|boot|login|passwd|port [number]
     sl-ctl drm probe|take|steal|log [seconds]
+    sl-ctl drm tty take|steal keys|ssh|both|buttons [seconds]
 
 ## SSH
 
@@ -42,9 +43,27 @@ Off by default; turn it on from the Action menu. The system command appears afte
 | `probe` | Lists connectors and modes. Changes nothing. |
 | `take [seconds]` | Stops Android's display stack, fills the screen teal, restarts Android's display. |
 | `steal [seconds]` | Borrows the composer's display handle, freezes the composer, fills the screen, unfreezes it. |
+| `tty take\|steal INPUT [seconds]` | A shell on the phone's screen. See [TTY](#tty). |
 | `log` | Prints the latest log. |
 
-Duration is 1 to 60 seconds, default 10. If a run's script dies, a backup timer restores the display (`take`) or unfreezes the composer (`steal`).
+For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's script dies, a backup timer restores the display (`take`) or unfreezes the composer (`steal`).
+
+### TTY
+
+    sl-ctl drm tty take ssh 120    # type here, see it on the phone too
+
+| Input | Typing comes from |
+|---|---|
+| `ssh` | The terminal running the command, which also mirrors the output. |
+| `keys` | A keyboard attached to the phone (US layout). |
+| `both` | Both of the above. |
+| `buttons` | Power opens a menu of test commands; volume keys move. |
+
+- The time limit is optional. Without one the tty runs until you type `exit`.
+- **Holding both volume keys for 2 seconds always quits.**
+- With `take`, quitting soft reboots the phone. Bluetooth keyboards are unlikely to work there, since Android's Bluetooth stops with it; use USB.
+- With `steal`, Android is left frozen behind the tty and may soft reboot itself on long runs. The tty then quits.
+- The screen is 50 columns by 53 rows. A larger SSH window will not match full-screen programs.
 
 ### Logs
 
@@ -70,4 +89,4 @@ Remove the module in Magisk. Keys and settings stay in `/data/adb/still-linux/`,
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+GPL-3.0. See [LICENSE](LICENSE). The tty uses [libvterm](https://github.com/neovim/libvterm) (MIT) and the [Spleen](https://github.com/fcambus/spleen) font (BSD-2); their notices are included in the zip.

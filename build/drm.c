@@ -1,4 +1,4 @@
-/* sl-drm-bin: probe | fill SECONDS | steal PID SECONDS. Raw KMS ioctls, no libdrm. */
+/* sl-drm-bin: probe | fill SECONDS | steal PID SECONDS | tty ... Raw KMS ioctls, no libdrm. */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#include "kms.h"
 
 #define P(x) ((uint64_t)(uintptr_t)(x))
 #define MAX 64
@@ -118,45 +119,76 @@ static void clear_planes(int fd, uint32_t crtc) {
   }
 }
 
-static int fill(int fd, int seconds) {
-  struct screen s;
-  if (find_screen(fd, &s)) return 1;
-  struct drm_mode_create_dumb d = {.width = s.mode.hdisplay, .height = s.mode.vdisplay, .bpp = 32};
-  if (io(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d, "create buffer")) return 1;
-  struct drm_mode_map_dumb m = {.handle = d.handle};
+/* What kms_close needs to undo kms_open. */
+static struct {
+  int fd;
+  struct screen screen;
+  struct drm_mode_create_dumb buf;
+  struct drm_mode_fb_cmd fb;
+  struct drm_mode_crtc old;
+} cur;
+
+/* Put a buffer of ours on the screen. fd must hold DRM master. */
+static int show(int fd, struct kms *k) {
+  struct screen *s = &cur.screen;
+  cur.fd = fd;
+  if (find_screen(fd, s)) return 1;
+  cur.buf = (struct drm_mode_create_dumb){.width = s->mode.hdisplay, .height = s->mode.vdisplay, .bpp = 32};
+  if (io(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cur.buf, "create buffer")) return 1;
+  struct drm_mode_map_dumb m = {.handle = cur.buf.handle};
   if (io(fd, DRM_IOCTL_MODE_MAP_DUMB, &m, "map buffer")) return 1;
-  uint32_t *px = mmap(0, d.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+  uint32_t *px = mmap(0, cur.buf.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
   if (px == MAP_FAILED) { perror("mmap"); return 1; }
-  for (uint64_t i = 0; i < d.size / 4; i++) px[i] = 0x0000b894; /* teal */
-  struct drm_mode_fb_cmd fb = {.width = d.width, .height = d.height, .pitch = d.pitch,
-                               .bpp = 32, .depth = 24, .handle = d.handle};
-  if (io(fd, DRM_IOCTL_MODE_ADDFB, &fb, "add framebuffer")) return 1;
-  struct drm_mode_crtc old = {.crtc_id = s.crtc};
-  io(fd, DRM_IOCTL_MODE_GETCRTC, &old, "get crtc");
+  memset(px, 0, cur.buf.size);
+  cur.fb = (struct drm_mode_fb_cmd){.width = cur.buf.width, .height = cur.buf.height,
+      .pitch = cur.buf.pitch, .bpp = 32, .depth = 24, .handle = cur.buf.handle};
+  if (io(fd, DRM_IOCTL_MODE_ADDFB, &cur.fb, "add framebuffer")) return 1;
+  cur.old = (struct drm_mode_crtc){.crtc_id = s->crtc};
+  io(fd, DRM_IOCTL_MODE_GETCRTC, &cur.old, "get crtc");
   /* keep the refresh rate already in use, if any */
-  if (old.mode_valid && old.mode.hdisplay == s.mode.hdisplay && old.mode.vdisplay == s.mode.vdisplay)
-    s.mode = old.mode;
-  clear_planes(fd, s.crtc);
-  struct drm_mode_crtc set = {.crtc_id = s.crtc, .fb_id = fb.fb_id, .mode = s.mode,
-                              .mode_valid = 1, .set_connectors_ptr = P(&s.conn),
+  if (cur.old.mode_valid && cur.old.mode.hdisplay == s->mode.hdisplay &&
+      cur.old.mode.vdisplay == s->mode.vdisplay)
+    s->mode = cur.old.mode;
+  clear_planes(fd, s->crtc);
+  struct drm_mode_crtc set = {.crtc_id = s->crtc, .fb_id = cur.fb.fb_id, .mode = s->mode,
+                              .mode_valid = 1, .set_connectors_ptr = P(&s->conn),
                               .count_connectors = 1};
-  int failed = io(fd, DRM_IOCTL_MODE_SETCRTC, &set, "SETCRTC");
-  if (!failed) {
-    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = fb.fb_id};
-    ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty); /* command-mode panels */
-    puts("the screen is ours");
-    sleep(seconds);
-    if (old.fb_id) {
-      old.set_connectors_ptr = P(&s.conn);
-      old.count_connectors = 1;
-      io(fd, DRM_IOCTL_MODE_SETCRTC, &old, "restore crtc");
-    }
+  if (io(fd, DRM_IOCTL_MODE_SETCRTC, &set, "SETCRTC")) return 1;
+  k->px = px;
+  k->w = cur.buf.width;
+  k->h = cur.buf.height;
+  k->stride = cur.buf.pitch / 4;
+  puts("the screen is ours");
+  kms_flush(k);
+  return 0;
+}
+
+void kms_flush(struct kms *k) {
+  (void)k;
+  struct drm_mode_fb_dirty_cmd dirty = {.fb_id = cur.fb.fb_id};
+  ioctl(cur.fd, DRM_IOCTL_MODE_DIRTYFB, &dirty); /* command-mode panels */
+}
+
+void kms_close(struct kms *k) {
+  if (cur.old.fb_id) {
+    cur.old.set_connectors_ptr = P(&cur.screen.conn);
+    cur.old.count_connectors = 1;
+    io(cur.fd, DRM_IOCTL_MODE_SETCRTC, &cur.old, "restore crtc");
   }
-  ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
-  munmap(px, d.size);
-  struct drm_mode_destroy_dumb gone = {.handle = d.handle};
-  ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &gone);
-  return failed != 0;
+  ioctl(cur.fd, DRM_IOCTL_MODE_RMFB, &cur.fb.fb_id);
+  munmap(k->px, cur.buf.size);
+  struct drm_mode_destroy_dumb gone = {.handle = cur.buf.handle};
+  ioctl(cur.fd, DRM_IOCTL_MODE_DESTROY_DUMB, &gone);
+  if (k->stolen_pid) kill(k->stolen_pid, SIGCONT);
+}
+
+static int fill(struct kms *k, int seconds) {
+  for (int y = 0; y < k->h; y++)
+    for (int x = 0; x < k->w; x++) k->px[y * k->stride + x] = 0x0000b894; /* teal */
+  kms_flush(k);
+  sleep(seconds);
+  kms_close(k);
+  return 0;
 }
 
 /* Duplicate PID's open handle on card0; it shares that process's master rights. */
@@ -180,28 +212,39 @@ static int steal_fd(int pid) {
   return got;
 }
 
-int main(int argc, char **argv) {
-  setvbuf(stdout, 0, _IOLBF, 0);
-  const char *cmd = argc > 1 ? argv[1] : "";
-  if (!strcmp(cmd, "steal") && argc == 4) {
-    int pid = atoi(argv[2]), fd = steal_fd(pid);
+int kms_open(struct kms *k, int pid) {
+  memset(k, 0, sizeof *k);
+  if (pid) {
+    int fd = steal_fd(pid);
     if (fd < 0) return 1;
     kill(pid, SIGSTOP); /* don't let two drivers fight */
-    int r = fill(fd, atoi(argv[3]));
-    kill(pid, SIGCONT);
-    return r;
-  }
-  if (strcmp(cmd, "probe") && !(!strcmp(cmd, "fill") && argc == 3)) {
-    fputs("usage: sl-drm-bin probe | fill SECONDS | steal PID SECONDS\n", stderr);
-    return 2;
+    if (show(fd, k)) { kill(pid, SIGCONT); return 1; }
+    k->stolen_pid = pid;
+    return 0;
   }
   int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
   if (fd < 0) { perror("/dev/dri/card0"); return 1; }
+  if (io(fd, DRM_IOCTL_SET_MASTER, 0, "SET_MASTER (someone else holds the screen?)")) return 1;
+  return show(fd, k);
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IOLBF, 0);
+  const char *cmd = argc > 1 ? argv[1] : "";
+  struct kms k;
+  if (!strcmp(cmd, "tty")) return tty_main(argc - 1, argv + 1);
+  if (!strcmp(cmd, "steal") && argc == 4)
+    return kms_open(&k, atoi(argv[2])) ? 1 : fill(&k, atoi(argv[3]));
+  if (!strcmp(cmd, "fill") && argc == 3)
+    return kms_open(&k, 0) ? 1 : fill(&k, atoi(argv[2]));
   if (!strcmp(cmd, "probe")) {
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) { perror("/dev/dri/card0"); return 1; }
     struct screen s;
     ioctl(fd, DRM_IOCTL_DROP_MASTER, 0); /* never keep control while probing */
     return find_screen(fd, &s) != 0;
   }
-  if (io(fd, DRM_IOCTL_SET_MASTER, 0, "SET_MASTER (someone else holds the screen?)")) return 1;
-  return fill(fd, atoi(argv[2]));
+  fputs("usage: sl-drm-bin probe | fill SECONDS | steal PID SECONDS |\n"
+        "       tty keys|ssh|both|buttons SECONDS [PID]\n", stderr);
+  return 2;
 }

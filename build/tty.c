@@ -1,0 +1,375 @@
+/* sl-drm-bin tty MODE SECONDS [PID]: a shell on the bare screen.
+ * MODE: keys (attached keyboard), ssh (the calling terminal), both, buttons.
+ * SECONDS 0 means no limit. PID is the composer to steal the screen from.
+ * Holding both volume buttons for 2 seconds always quits. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <vterm.h>
+#include "font.h" /* generated: FONT_W, FONT_H, font[] */
+#include "kms.h"
+
+#define SCALE 2
+#define CW (FONT_W * SCALE)
+#define CH (FONT_H * SCALE)
+#define TOP 120 /* stay clear of the camera hole and rounded corners */
+#define BOTTOM 48
+#define SIDE 10
+#define MAXDEV 24
+
+static struct kms k;
+static VTerm *vt;
+static VTermScreen *screen;
+static VTermPos cursor;
+static int master = -1, rows, cols, dirty = 1, cursor_shown = 1;
+static volatile sig_atomic_t quit;
+
+static void on_signal(int sig) { (void)sig; quit = 1; }
+
+static long now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+static void send_pty(const char *s, size_t n) {
+  while (n) {
+    ssize_t w = write(master, s, n);
+    if (w <= 0) { if (errno == EINTR) continue; return; }
+    s += w; n -= w;
+  }
+}
+static void send_str(const char *s) { send_pty(s, strlen(s)); }
+
+/* ---- drawing ---- */
+
+static const unsigned short *glyph(uint32_t c) {
+  int lo = 0, hi = sizeof font / sizeof *font - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    if (font[mid].code == c) return font[mid].row;
+    if (font[mid].code < c) lo = mid + 1; else hi = mid - 1;
+  }
+  return c == '?' ? NULL : glyph('?');
+}
+
+static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg) {
+  int x0 = SIDE + col * CW, y0 = TOP + row * CH;
+  const unsigned short *g = c && c != ' ' ? glyph(c) : NULL;
+  for (int y = 0; y < CH; y++) {
+    uint32_t *line = k.px + (size_t)(y0 + y) * k.stride + x0;
+    unsigned bits = g ? g[y / SCALE] : 0;
+    for (int x = 0; x < CW; x++) line[x] = bits & (0x8000u >> (x / SCALE)) ? fg : bg;
+  }
+}
+
+static uint32_t rgb(VTermColor c) {
+  vterm_screen_convert_color_to_rgb(screen, &c);
+  return c.rgb.red << 16 | c.rgb.green << 8 | c.rgb.blue;
+}
+
+/* the menu driven by the phone's buttons */
+static const struct { const char *label, *input; } menu[] = {
+  {"Exit tty", NULL},
+  {"Show system (uname -a)", "uname -a\n"},
+  {"Show date", "date\n"},
+  {"Show network (ip addr)", "ip -4 addr\n"},
+  {"List / (ls /)", "ls /\n"},
+  {"Memory (free -h)", "free -h\n"},
+  {"Kernel log (dmesg | tail)", "dmesg | tail -n 20\n"},
+  {"Press Enter", "\r"},
+  {"Press Ctrl-C", "\003"},
+  {"Clear screen", "clear\n"},
+  {"Close menu", ""},
+};
+#define ITEMS (int)(sizeof menu / sizeof *menu)
+static int menu_open, menu_at, buttons_mode;
+
+static void draw_text(int row, const char *s, uint32_t fg, uint32_t bg) {
+  int col = 0;
+  for (; *s && col < cols; s++, col++) draw_char(col, row, (unsigned char)*s, fg, bg);
+  for (; col < cols; col++) draw_char(col, row, ' ', fg, bg);
+}
+
+static void redraw(void) {
+  for (int row = 0; row < rows; row++)
+    for (int col = 0; col < cols; col++) {
+      VTermScreenCell cell;
+      VTermPos pos = {row, col};
+      vterm_screen_get_cell(screen, pos, &cell);
+      if (cell.chars[0] == (uint32_t)-1) continue; /* second half of a wide one */
+      uint32_t fg = rgb(cell.fg), bg = rgb(cell.bg);
+      int invert = cell.attrs.reverse ^
+                   (cursor_shown && row == cursor.row && col == cursor.col);
+      draw_char(col, row, cell.chars[0], invert ? bg : fg, invert ? fg : bg);
+    }
+  if (buttons_mode && !menu_open)
+    draw_text(rows - 1, " Power: menu | hold both volume keys: quit", 0, 0x00b894);
+  if (menu_open) {
+    draw_text(0, " Volume: move    Power: select", 0, 0x00b894);
+    for (int i = 0; i < ITEMS; i++)
+      draw_text(i + 1, menu[i].label, i == menu_at ? 0 : 0xffffff,
+                i == menu_at ? 0xffffff : 0x303030);
+  }
+  kms_flush(&k);
+}
+
+static int damage(VTermRect r, void *u) { (void)r; (void)u; dirty = 1; return 1; }
+static int move_cursor(VTermPos p, VTermPos old, int visible, void *u) {
+  (void)old; (void)u;
+  cursor = p; cursor_shown = visible; dirty = 1;
+  return 1;
+}
+static const VTermScreenCallbacks callbacks = {.damage = damage, .movecursor = move_cursor};
+/* replies to terminal queries go back to the program */
+static int mute; /* set while the SSH terminal will answer queries itself */
+static void reply(const char *s, size_t n, void *u) { (void)u; if (!mute) send_pty(s, n); }
+
+/* ---- input devices ---- */
+
+static struct { int fd, num, keyboard; } dev[MAXDEV];
+static int ndev;
+
+static int has(const unsigned long *bits, int code) {
+  return bits[code / (8 * sizeof *bits)] >> (code % (8 * sizeof *bits)) & 1;
+}
+
+/* Open new input devices: keyboards if wanted, and always the phone buttons. */
+static void scan_input(int want_keyboard) {
+  for (int n = 0; n < 64 && ndev < MAXDEV; n++) {
+    int i = 0;
+    while (i < ndev && dev[i].num != n) i++;
+    if (i < ndev) continue;
+    char path[32];
+    snprintf(path, sizeof path, "/dev/input/event%d", n);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) continue;
+    unsigned long bits[KEY_CNT / (8 * sizeof(long)) + 1] = {0};
+    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits);
+    int keyboard = has(bits, KEY_A) && has(bits, KEY_ENTER);
+    int button = has(bits, KEY_VOLUMEUP) || has(bits, KEY_VOLUMEDOWN) || has(bits, KEY_POWER);
+    if (!button && !(keyboard && want_keyboard)) { close(fd); continue; }
+    ioctl(fd, EVIOCGRAB, 1); /* Android must not react to these too */
+    dev[ndev].fd = fd; dev[ndev].num = n; dev[ndev].keyboard = keyboard && want_keyboard;
+    char name[64] = "?";
+    ioctl(fd, EVIOCGNAME(sizeof name), name);
+    fprintf(stderr, "input: %s (%s)\n", name, dev[ndev].keyboard ? "keyboard" : "buttons");
+    ndev++;
+  }
+}
+
+/* US layout: plain and shifted characters by key code */
+static const char plain[] =
+  "\0\0331234567890-=\177\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+static const char shifted[] =
+  "\0\033!@#$%^&*()_+\177\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+
+static int lshift, rshift, lctrl, rctrl, lalt, ralt, caps;
+
+static void key(int code, int value) {
+  switch (code) {
+    case KEY_LEFTSHIFT: lshift = value != 0; return;
+    case KEY_RIGHTSHIFT: rshift = value != 0; return;
+    case KEY_LEFTCTRL: lctrl = value != 0; return;
+    case KEY_RIGHTCTRL: rctrl = value != 0; return;
+    case KEY_LEFTALT: lalt = value != 0; return;
+    case KEY_RIGHTALT: ralt = value != 0; return;
+    case KEY_CAPSLOCK: if (value == 1) caps = !caps; return;
+  }
+  if (!value) return;
+  VTermModifier mod = (lshift || rshift ? VTERM_MOD_SHIFT : 0) |
+                      (lctrl || rctrl ? VTERM_MOD_CTRL : 0) | (lalt || ralt ? VTERM_MOD_ALT : 0);
+  VTermKey special = VTERM_KEY_NONE;
+  switch (code) {
+    case KEY_UP: special = VTERM_KEY_UP; break;
+    case KEY_DOWN: special = VTERM_KEY_DOWN; break;
+    case KEY_LEFT: special = VTERM_KEY_LEFT; break;
+    case KEY_RIGHT: special = VTERM_KEY_RIGHT; break;
+    case KEY_HOME: special = VTERM_KEY_HOME; break;
+    case KEY_END: special = VTERM_KEY_END; break;
+    case KEY_PAGEUP: special = VTERM_KEY_PAGEUP; break;
+    case KEY_PAGEDOWN: special = VTERM_KEY_PAGEDOWN; break;
+    case KEY_INSERT: special = VTERM_KEY_INS; break;
+    case KEY_DELETE: special = VTERM_KEY_DEL; break;
+    case KEY_KPENTER: special = VTERM_KEY_ENTER; break;
+  }
+  if (code >= KEY_F1 && code <= KEY_F10) special = VTERM_KEY_FUNCTION(code - KEY_F1 + 1);
+  if (special != VTERM_KEY_NONE) { vterm_keyboard_key(vt, special, mod); return; }
+  if (code >= (int)sizeof plain - 1 || !plain[code]) return;
+  char c = (mod & VTERM_MOD_SHIFT) ? shifted[code] : plain[code];
+  if (caps && plain[code] >= 'a' && plain[code] <= 'z')
+    c = (mod & VTERM_MOD_SHIFT) ? plain[code] : shifted[code];
+  if (mod & VTERM_MOD_CTRL) c &= 0x1f;
+  if (mod & VTERM_MOD_ALT) send_pty("\033", 1);
+  send_pty(&c, 1);
+}
+
+static int volup, voldown;
+static long both_since;
+
+/* returns 1 if the key was one of the phone's buttons */
+static int button(int code, int value) {
+  if (code != KEY_VOLUMEUP && code != KEY_VOLUMEDOWN && code != KEY_POWER) return 0;
+  if (code == KEY_VOLUMEUP) volup = value != 0;
+  if (code == KEY_VOLUMEDOWN) voldown = value != 0;
+  if (volup && voldown) { if (!both_since) both_since = now_ms(); }
+  else both_since = 0;
+  if (!buttons_mode || value != 1) return 1;
+  dirty = 1;
+  if (!menu_open) { if (code == KEY_POWER) menu_open = 1; return 1; }
+  if (code == KEY_VOLUMEUP) menu_at = (menu_at + ITEMS - 1) % ITEMS;
+  if (code == KEY_VOLUMEDOWN) menu_at = (menu_at + 1) % ITEMS;
+  if (code == KEY_POWER) {
+    menu_open = 0;
+    if (menu[menu_at].input) send_str(menu[menu_at].input);
+    else quit = 1;
+  }
+  return 1;
+}
+
+static void read_input(int i) {
+  struct input_event ev[32];
+  ssize_t n = read(dev[i].fd, ev, sizeof ev);
+  if (n < 0 && errno == ENODEV) { /* unplugged */
+    close(dev[i].fd);
+    dev[i] = dev[--ndev];
+    lshift = rshift = lctrl = rctrl = lalt = ralt = 0;
+    return;
+  }
+  for (int j = 0; j < n / (ssize_t)sizeof *ev; j++)
+    if (ev[j].type == EV_KEY && !button(ev[j].code, ev[j].value) && dev[i].keyboard)
+      key(ev[j].code, ev[j].value);
+}
+
+/* copy output to the SSH terminal, giving up if it stops reading */
+static void mirror(const char *s, size_t n) {
+  while (n) {
+    struct pollfd p = {1, POLLOUT, 0};
+    if (poll(&p, 1, 500) <= 0 || !(p.revents & POLLOUT)) return;
+    ssize_t w = write(1, s, n > 512 ? 512 : n);
+    if (w <= 0) return;
+    s += w; n -= w;
+  }
+}
+
+static pid_t start_shell(void) {
+  master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+  if (master < 0 || grantpt(master) || unlockpt(master)) { perror("pty"); return -1; }
+  const char *name = ptsname(master), *sh = getenv("SL_SHELL");
+  if (!sh) sh = "/system/bin/sh";
+  struct winsize size = {.ws_row = rows, .ws_col = cols};
+  pid_t pid = fork();
+  if (pid) return pid;
+  setsid();
+  int fd = open(name, O_RDWR);
+  if (fd < 0) _exit(127);
+  ioctl(fd, TIOCSCTTY, 0);
+  ioctl(fd, TIOCSWINSZ, &size);
+  dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+  if (fd > 2) close(fd);
+  signal(SIGHUP, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+  setenv("TERM", "xterm-256color", 1);
+  setenv("HOME", "/data/adb/still-linux/root", 0);
+  if (chdir(getenv("HOME"))) {}
+  execl(sh, sh, "-i", (char *)NULL);
+  _exit(127);
+}
+
+int tty_main(int argc, char **argv) {
+  const char *mode = argc > 1 ? argv[1] : "";
+  int use_ssh = !strcmp(mode, "ssh") || !strcmp(mode, "both");
+  int use_keys = !strcmp(mode, "keys") || !strcmp(mode, "both");
+  buttons_mode = !strcmp(mode, "buttons");
+  if (!(use_ssh || use_keys || buttons_mode) || argc < 3) {
+    fputs("usage: sl-drm-bin tty keys|ssh|both|buttons SECONDS [PID]\n", stderr);
+    return 2;
+  }
+  long seconds = atol(argv[2]);
+  int composer = argc > 3 ? atoi(argv[3]) : 0;
+
+  signal(SIGHUP, SIG_IGN); signal(SIGPIPE, SIG_IGN);
+  signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
+  /* stdout carries the terminal in ssh modes: report on stderr instead */
+  int term_out = dup(1);
+  dup2(2, 1);
+  if (kms_open(&k, composer)) return 1;
+  cols = (k.w - 2 * SIDE) / CW;
+  rows = (k.h - TOP - BOTTOM) / CH;
+  fprintf(stderr, "terminal is %d columns by %d rows\n", cols, rows);
+
+  vt = vterm_new(rows, cols);
+  vterm_set_utf8(vt, 1);
+  vterm_output_set_callback(vt, reply, NULL);
+  screen = vterm_obtain_screen(vt);
+  vterm_screen_set_callbacks(screen, &callbacks, NULL);
+  vterm_screen_enable_altscreen(screen, 1);
+  vterm_screen_reset(screen, 1);
+
+  pid_t shell = start_shell();
+  struct termios saved;
+  int raw = 0;
+  dup2(term_out, 1);
+  if (use_ssh && !tcgetattr(0, &saved)) {
+    struct termios t = saved;
+    cfmakeraw(&t);
+    raw = !tcsetattr(0, TCSANOW, &t);
+  }
+
+  long end = seconds > 0 ? now_ms() + seconds * 1000 : 0, scanned = -5000, drawn = 0;
+  int ssh_alive = use_ssh;
+  while (shell > 0 && !quit) {
+    long now = now_ms();
+    if (end && now >= end) break;
+    if (both_since && now - both_since >= 2000) break;
+    /* if Android restarted the composer, give the screen back to it */
+    if (composer && kill(composer, 0)) break;
+    if (now - scanned >= 2000) { scan_input(use_keys); scanned = now; }
+    if (dirty && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
+
+    struct pollfd p[2 + MAXDEV];
+    p[0] = (struct pollfd){master, POLLIN, 0};
+    p[1] = (struct pollfd){ssh_alive ? 0 : -1, POLLIN, 0};
+    for (int i = 0; i < ndev; i++) p[2 + i] = (struct pollfd){dev[i].fd, POLLIN, 0};
+    int count = ndev;
+    if (poll(p, 2 + count, dirty ? 30 : 200) < 0) continue;
+    char buf[4096];
+    if (p[0].revents) {
+      ssize_t n = read(master, buf, sizeof buf);
+      if (n <= 0) break; /* the shell exited */
+      mute = use_ssh && ssh_alive; /* answering too would double the reply */
+      vterm_input_write(vt, buf, n);
+      mute = 0;
+      vterm_screen_flush_damage(screen);
+      if (use_ssh && ssh_alive) mirror(buf, n);
+      dirty = 1;
+    }
+    if (p[1].revents) {
+      ssize_t n = read(0, buf, sizeof buf);
+      if (n > 0) send_pty(buf, n);
+      else {
+        ssh_alive = 0;
+        if (!use_keys) break; /* nothing left to type with */
+      }
+    }
+    for (int i = count - 1; i >= 0; i--)
+      if (p[2 + i].revents) read_input(i);
+  }
+
+  if (raw) tcsetattr(0, TCSANOW, &saved);
+  for (int i = 0; i < ndev; i++) close(dev[i].fd);
+  if (shell > 0) { kill(-shell, SIGHUP); close(master); waitpid(shell, NULL, WNOHANG); }
+  dup2(2, 1);
+  kms_close(&k);
+  return shell > 0 ? 0 : 1;
+}
