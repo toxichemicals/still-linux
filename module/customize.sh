@@ -16,4 +16,5 @@ cp -r "$MODPATH/features" "$LIVE/"
 chmod 755 "$LIVE"/features/ssh/bin/*
 cp "$MODPATH/action.sh" "$LIVE/"
 sh "$LIVE/features/ssh/ctl.sh" start
+sh "$LIVE/features/cli/toggle.sh" sync "$MODPATH" # keep sl-ctl across updates
 ui_print "- Control SSH with the Action button (after one reboot)"

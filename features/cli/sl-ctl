@@ -1,0 +1,12 @@
+#!/system/bin/sh
+# sl-ctl: control still-linux from any shell. Uses su when not already root.
+CTL=/data/adb/modules/still-linux/features/ssh/ctl.sh
+usage() { echo "usage: sl-ctl ssh start|stop|status|boot|login|passwd|port [number]"; exit 1; }
+[ "$1" = ssh ] || usage
+shift
+# arguments end up in a root command line, so allow plain words only
+for a in "$@"; do
+  case "$a" in *[!a-z0-9-]*) usage ;; esac
+done
+if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$CTL" "$@"; fi
+exec su -c "/system/bin/sh $CTL $*"

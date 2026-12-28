@@ -23,11 +23,12 @@ while true; do
     2) label="Toggle start on boot"; cmd=boot ;;
     3) label="Toggle login mode (key / password)"; cmd=login ;;
     4) label="Change port (22 / 2222 / 8022)"; cmd=port ;;
-    5) label="Exit"; cmd= ;;
+    5) label="Enable/Disable sl-ctl"; cmd=cli ;;
+    6) label="Exit"; cmd= ;;
   esac
   echo "> $label"
   k=$(key) || { echo "Timed out."; exit 0; }
-  if [ "$k" = down ]; then i=$(((i + 1) % 6)); continue; fi
+  if [ "$k" = down ]; then i=$(((i + 1) % 7)); continue; fi
   [ -n "$cmd" ] || exit 0
-  sh "$CTL" "$cmd"
+  if [ "$cmd" = cli ]; then sh "${0%/*}/features/cli/toggle.sh"; else sh "$CTL" "$cmd"; fi
 done

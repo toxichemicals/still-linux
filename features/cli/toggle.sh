@@ -1,0 +1,31 @@
+#!/system/bin/sh
+# Install or remove sl-ctl. "toggle.sh sync <moddir>" reapplies the saved choice.
+MODDIR=${2:-$(cd "${0%/*}/../.." && pwd)}
+SRC=$MODDIR/features/cli/sl-ctl
+FLAG=/data/adb/still-linux/sl-ctl
+TBIN=/data/data/com.termux/files/usr/bin
+
+add() {
+  mkdir -p "$MODDIR/system/bin"
+  cp "$SRC" "$MODDIR/system/bin/sl-ctl"
+  chmod 755 "$MODDIR/system/bin/sl-ctl"
+  echo "sl-ctl: system command ready after a reboot"
+  if [ -d "$TBIN" ]; then
+    sed '1s|.*|#!/data/data/com.termux/files/usr/bin/sh|' "$SRC" > "$TBIN/sl-ctl"
+    chown "$(stat -c %u:%g "$TBIN")" "$TBIN/sl-ctl"
+    chcon "$(ls -Zd "$TBIN" | awk '{print $1}')" "$TBIN/sl-ctl" 2>/dev/null
+    chmod 700 "$TBIN/sl-ctl"
+    echo "sl-ctl: added to Termux (allow Termux in Magisk when asked)"
+  else
+    echo "sl-ctl: Termux not found, skipped"
+  fi
+}
+remove() {
+  rm -f "$MODDIR/system/bin/sl-ctl" "$TBIN/sl-ctl"
+  echo "sl-ctl: removed (system command goes away after a reboot)"
+}
+
+case "$1" in
+  sync) if [ -f "$FLAG" ]; then add; fi ;;
+  *) if [ -f "$FLAG" ]; then rm "$FLAG"; remove; else : > "$FLAG"; add; fi ;;
+esac
