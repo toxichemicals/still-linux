@@ -6,6 +6,7 @@ chmod 700 /data/adb/still-linux "$DATA"
 chmod 600 "$DATA/authorized_keys"
 ui_print "- Put your public key in $DATA/authorized_keys"
 set_perm_recursive "$MODPATH/features/ssh/bin" 0 0 0755 0755
+set_perm_recursive "$MODPATH/features/drm/bin" 0 0 0755 0755
 
 # Start SSH now, without a reboot. The binaries expect to live in modules/,
 # which Magisk only fills at the next boot, so copy them there early.
@@ -15,6 +16,7 @@ rm -rf "$LIVE/features" # a running binary cannot be overwritten
 cp -r "$MODPATH/features" "$LIVE/"
 chmod 755 "$LIVE"/features/ssh/bin/*
 cp "$MODPATH/action.sh" "$LIVE/"
+chmod 755 "$LIVE"/features/drm/bin/*
 sh "$LIVE/features/ssh/ctl.sh" start
 sh "$LIVE/features/cli/toggle.sh" sync "$MODPATH" # keep sl-ctl across updates
 ui_print "- Control SSH with the Action button (after one reboot)"

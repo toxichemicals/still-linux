@@ -9,6 +9,8 @@ add() {
   mkdir -p "$MODDIR/system/bin"
   cp "$SRC" "$MODDIR/system/bin/sl-ctl"
   chmod 755 "$MODDIR/system/bin/sl-ctl"
+  printf '#!/system/bin/sh\nexec sl-ctl drm "${@:-take}"\n' > "$MODDIR/system/bin/sl-drm"
+  chmod 755 "$MODDIR/system/bin/sl-drm"
   echo "sl-ctl: system command ready after a reboot"
   if [ -d "$TBIN" ]; then
     sed '1s|.*|#!/data/data/com.termux/files/usr/bin/sh|' "$SRC" > "$TBIN/sl-ctl"
@@ -21,7 +23,7 @@ add() {
   fi
 }
 remove() {
-  rm -f "$MODDIR/system/bin/sl-ctl" "$TBIN/sl-ctl"
+  rm -f "$MODDIR/system/bin/sl-ctl" "$MODDIR/system/bin/sl-drm" "$TBIN/sl-ctl"
   echo "sl-ctl: removed (system command goes away after a reboot)"
 }
 

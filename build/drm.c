@@ -1,0 +1,171 @@
+/* sl-drm-bin: probe | fill SECONDS | steal PID SECONDS. Raw KMS ioctls, no libdrm. */
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+
+#define P(x) ((uint64_t)(uintptr_t)(x))
+#define MAX 64
+
+static int io(int fd, unsigned long req, void *arg, const char *what) {
+  int r = ioctl(fd, req, arg);
+  if (r) perror(what);
+  return r;
+}
+
+struct screen { uint32_t conn, crtc; struct drm_mode_modeinfo mode; };
+
+/* List connectors; remember the first connected one and a CRTC for it. */
+static int find_screen(int fd, struct screen *s) {
+  uint32_t crtcs[MAX], conns[MAX];
+  struct drm_mode_card_res res = {0};
+  if (io(fd, DRM_IOCTL_MODE_GETRESOURCES, &res, "resources")) return -1;
+  if (res.count_crtcs > MAX || res.count_connectors > MAX) return -1;
+  res.count_fbs = res.count_encoders = 0;
+  res.crtc_id_ptr = P(crtcs);
+  res.connector_id_ptr = P(conns);
+  if (io(fd, DRM_IOCTL_MODE_GETRESOURCES, &res, "resources")) return -1;
+  int found = -1;
+  for (unsigned i = 0; i < res.count_connectors; i++) {
+    static struct drm_mode_modeinfo modes[512];
+    uint32_t encs[MAX], props[512];
+    uint64_t vals[512];
+    struct drm_mode_get_connector c = {.connector_id = conns[i]};
+    if (io(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c, "connector")) continue;
+    if (c.count_modes > 512 || c.count_encoders > MAX || c.count_props > 512) continue;
+    c.modes_ptr = P(modes);
+    c.encoders_ptr = P(encs);
+    c.props_ptr = P(props);
+    c.prop_values_ptr = P(vals);
+    if (io(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c, "connector")) continue;
+    printf("connector %u type %u %s, %u modes\n", c.connector_id, c.connector_type,
+           c.connection == 1 ? "connected" : "disconnected", c.count_modes);
+    for (unsigned m = 0; m < c.count_modes; m++)
+      printf("  mode %ux%u@%u\n", modes[m].hdisplay, modes[m].vdisplay, modes[m].vrefresh);
+    if (found == 0 || c.connection != 1 || !c.count_modes) continue;
+    for (unsigned e = 0; e < c.count_encoders && found; e++) {
+      struct drm_mode_get_encoder enc = {.encoder_id = c.encoder_id ? c.encoder_id : encs[e]};
+      if (io(fd, DRM_IOCTL_MODE_GETENCODER, &enc, "encoder")) continue;
+      for (unsigned k = 0; k < res.count_crtcs; k++)
+        if (enc.crtc_id ? enc.crtc_id == crtcs[k] : (enc.possible_crtcs >> k) & 1) {
+          s->conn = c.connector_id;
+          s->crtc = crtcs[k];
+          s->mode = modes[0];
+          found = 0;
+          break;
+        }
+    }
+  }
+  if (!found) printf("using connector %u, crtc %u, %ux%u\n", s->conn, s->crtc,
+                     s->mode.hdisplay, s->mode.vdisplay);
+  return found;
+}
+
+/* Turn off other layers on our CRTC so they don't cover the picture. */
+static void clear_planes(int fd, uint32_t crtc) {
+  uint32_t ids[256];
+  struct drm_set_client_cap cap = {DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1};
+  ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
+  struct drm_mode_get_plane_res res = {.plane_id_ptr = P(ids), .count_planes = 256};
+  if (io(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res, "planes")) return;
+  for (unsigned i = 0; i < res.count_planes && i < 256; i++) {
+    struct drm_mode_get_plane p = {.plane_id = ids[i]};
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) || p.crtc_id != crtc) continue;
+    struct drm_mode_set_plane off = {.plane_id = ids[i]};
+    io(fd, DRM_IOCTL_MODE_SETPLANE, &off, "disable plane");
+  }
+}
+
+static int fill(int fd, int seconds) {
+  struct screen s;
+  if (find_screen(fd, &s)) return 1;
+  struct drm_mode_create_dumb d = {.width = s.mode.hdisplay, .height = s.mode.vdisplay, .bpp = 32};
+  if (io(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d, "create buffer")) return 1;
+  struct drm_mode_map_dumb m = {.handle = d.handle};
+  if (io(fd, DRM_IOCTL_MODE_MAP_DUMB, &m, "map buffer")) return 1;
+  uint32_t *px = mmap(0, d.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+  if (px == MAP_FAILED) { perror("mmap"); return 1; }
+  for (uint64_t i = 0; i < d.size / 4; i++) px[i] = 0x0000b894; /* teal */
+  struct drm_mode_fb_cmd fb = {.width = d.width, .height = d.height, .pitch = d.pitch,
+                               .bpp = 32, .depth = 24, .handle = d.handle};
+  if (io(fd, DRM_IOCTL_MODE_ADDFB, &fb, "add framebuffer")) return 1;
+  struct drm_mode_crtc old = {.crtc_id = s.crtc};
+  io(fd, DRM_IOCTL_MODE_GETCRTC, &old, "get crtc");
+  clear_planes(fd, s.crtc);
+  struct drm_mode_crtc set = {.crtc_id = s.crtc, .fb_id = fb.fb_id, .mode = s.mode,
+                              .mode_valid = 1, .set_connectors_ptr = P(&s.conn),
+                              .count_connectors = 1};
+  int failed = io(fd, DRM_IOCTL_MODE_SETCRTC, &set, "SETCRTC");
+  if (!failed) {
+    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = fb.fb_id};
+    ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty); /* command-mode panels */
+    puts("the screen is ours");
+    sleep(seconds);
+    if (old.fb_id) {
+      old.set_connectors_ptr = P(&s.conn);
+      old.count_connectors = 1;
+      io(fd, DRM_IOCTL_MODE_SETCRTC, &old, "restore crtc");
+    }
+  }
+  ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+  munmap(px, d.size);
+  struct drm_mode_destroy_dumb gone = {.handle = d.handle};
+  ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &gone);
+  return failed != 0;
+}
+
+/* Duplicate PID's open handle on card0; it shares that process's master rights. */
+static int steal_fd(int pid) {
+  char dir[64], path[320], link[64];
+  snprintf(dir, sizeof dir, "/proc/%d/fd", pid);
+  DIR *d = opendir(dir);
+  if (!d) { perror(dir); return -1; }
+  int pidfd = syscall(434 /* pidfd_open */, pid, 0), got = -1;
+  struct dirent *e;
+  while (pidfd >= 0 && got < 0 && (e = readdir(d))) {
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n < 0) continue;
+    link[n] = 0;
+    if (!strcmp(link, "/dev/dri/card0"))
+      got = syscall(438 /* pidfd_getfd */, pidfd, atoi(e->d_name), 0);
+  }
+  if (got < 0) perror("could not take the handle");
+  closedir(d);
+  return got;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, 0, _IOLBF, 0);
+  const char *cmd = argc > 1 ? argv[1] : "";
+  if (!strcmp(cmd, "steal") && argc == 4) {
+    int pid = atoi(argv[2]), fd = steal_fd(pid);
+    if (fd < 0) return 1;
+    kill(pid, SIGSTOP); /* don't let two drivers fight */
+    int r = fill(fd, atoi(argv[3]));
+    kill(pid, SIGCONT);
+    return r;
+  }
+  if (strcmp(cmd, "probe") && !(!strcmp(cmd, "fill") && argc == 3)) {
+    fputs("usage: sl-drm-bin probe | fill SECONDS | steal PID SECONDS\n", stderr);
+    return 2;
+  }
+  int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+  if (fd < 0) { perror("/dev/dri/card0"); return 1; }
+  if (!strcmp(cmd, "probe")) {
+    struct screen s;
+    ioctl(fd, DRM_IOCTL_DROP_MASTER, 0); /* never keep control while probing */
+    return find_screen(fd, &s) != 0;
+  }
+  if (io(fd, DRM_IOCTL_SET_MASTER, 0, "SET_MASTER (someone else holds the screen?)")) return 1;
+  return fill(fd, atoi(argv[2]));
+}

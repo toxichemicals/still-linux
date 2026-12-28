@@ -17,6 +17,7 @@ mkdir -p dist/stage/features
 cp -r features/. dist/stage/features/
 cp LICENSE dist/stage/
 sh build/openssh.sh dist/stage/features/ssh/bin
+sh build/drm.sh dist/stage/features/drm/bin
 (cd dist/stage && zip -qr ../still-linux.zip .)
 rm -rf dist/stage
 cp dist/still-linux.zip "$out/"

@@ -24,11 +24,17 @@ while true; do
     3) label="Toggle login mode (key / password)"; cmd=login ;;
     4) label="Change port (22 / 2222 / 8022)"; cmd=port ;;
     5) label="Enable/Disable sl-ctl"; cmd=cli ;;
-    6) label="Exit"; cmd= ;;
+    6) label="Screen: probe (safe)"; cmd=probe ;;
+    7) label="Screen: TAKE OVER for 10s (may reboot the phone)"; cmd=take ;;
+    8) label="Exit"; cmd= ;;
   esac
   echo "> $label"
   k=$(key) || { echo "Timed out."; exit 0; }
-  if [ "$k" = down ]; then i=$(((i + 1) % 7)); continue; fi
+  if [ "$k" = down ]; then i=$(((i + 1) % 9)); continue; fi
   [ -n "$cmd" ] || exit 0
-  if [ "$cmd" = cli ]; then sh "${0%/*}/features/cli/toggle.sh"; else sh "$CTL" "$cmd"; fi
+  case "$cmd" in
+    cli) sh "${0%/*}/features/cli/toggle.sh" ;;
+    probe|take) sh "${0%/*}/features/drm/ctl.sh" "$cmd" ;;
+    *) sh "$CTL" "$cmd" ;;
+  esac
 done
