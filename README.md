@@ -41,19 +41,19 @@ Off by default; turn it on from the Action menu. The system command appears afte
 |---|---|
 | `probe` | Lists connectors and modes. Changes nothing. |
 | `take [seconds]` | Stops Android's display stack, fills the screen teal, restarts Android's display. |
-| `steal [seconds]` | Borrows the composer's display handle, freezes the composer, fills the screen, restarts the composer. |
+| `steal [seconds]` | Borrows the composer's display handle, freezes the composer, fills the screen, unfreezes it. |
 | `log` | Prints the latest log. |
 
 Duration is 1 to 60 seconds, default 10. If a run's script dies, a backup timer restores the display (`take`) or unfreezes the composer (`steal`).
 
 ### Logs
 
-Logs are kept across reboots in `/sdcard/Downloads/sl-drm/`:
+Logs are written to `/data/adb/still-linux/drm-logs/` and copied to `/storage/emulated/0/sl-drm/`:
 
 - `latest-log.txt`: the most recent run
 - `YYYYMMDD-HHMMSS.log`: one per run
 
-Note that `Downloads` here is its own folder, not Android's built-in `Download`. Before the first unlock after a boot, logs go to `/data/adb/still-linux/drm-logs/` instead.
+The copy happens after a run, or at the next boot if the phone rebooted. In that case the log also gets the boot reason and, where the kernel provides it, the end of the previous kernel log. Copy failures are noted in `drm-logs/publish-error.txt`.
 
 ## Build
 

@@ -1,0 +1,37 @@
+#!/system/bin/sh
+# Copy sl-drm logs to shared storage. publish.sh now|later|boot
+# The originals stay in /data/adb, which works even when Android's display is down.
+SRC=/data/adb/still-linux/drm-logs
+DST=/storage/emulated/0/sl-drm
+
+if [ "$1" = boot ] && [ -f "$SRC/unfinished" ]; then
+  # the phone rebooted during a run: keep what the kernel remembers about it
+  log=$(cat "$SRC/unfinished")
+  {
+    echo "--- the phone rebooted during this run ---"
+    echo "boot reason: $(getprop sys.boot.reason) / $(getprop ro.boot.bootreason)"
+    for f in /sys/fs/pstore/console-ramoops*; do
+      [ -f "$f" ] && { echo "--- $f ---"; tail -n 300 "$f"; }
+    done
+  } | tee -a "$log" >> "$SRC/latest-log.txt"
+  rm "$SRC/unfinished"
+  sync
+fi
+
+[ -d "$SRC" ] || exit 0
+case "$1" in now) tries=1 ;; boot) tries=360 ;; *) sleep 20; tries=60 ;; esac
+i=0
+while [ "$i" -lt "$tries" ]; do
+  # Android/ only shows up once storage is mounted and unlocked
+  if [ -d /storage/emulated/0/Android ] &&
+    err=$({ mkdir -p "$DST" && cp "$SRC"/*.log "$SRC/latest-log.txt" "$DST/"; } 2>&1); then
+    echo "Logs copied to $DST"
+    exit 0
+  fi
+  i=$((i + 1))
+  [ "$i" -lt "$tries" ] && sleep 5
+done
+msg="could not copy logs to $DST: ${err:-storage not available}"
+echo "$(date) $msg" >> "$SRC/publish-error.txt"
+echo "$msg"
+exit 1

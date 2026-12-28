@@ -2,12 +2,8 @@
 # sl-drm [probe|take|steal] [seconds]. No argument means take. Never run at boot.
 DIR=$(cd "${0%/*}" && pwd)
 BIN=$DIR/bin/sl-drm-bin
-# /data/media/0 is what /sdcard shows. /sdcard itself stops working while
-# Android's display stack is down, so write to the real directory.
-MEDIA=/data/media/0
-LOGDIR=$MEDIA/Downloads/sl-drm
-# before the first unlock shared storage is still encrypted
-[ -d "$MEDIA/Android" ] || LOGDIR=/data/adb/still-linux/drm-logs
+# written here first; publish.sh copies them to /storage/emulated/0/sl-drm
+LOGDIR=/data/adb/still-linux/drm-logs
 LATEST=$LOGDIR/latest-log.txt
 # one takeover at a time; /dev is emptied by a reboot
 LOCK=/dev/still-linux-drm
@@ -17,17 +13,10 @@ case "$secs" in *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
 [ "$secs" -ge 1 ] && [ "$secs" -le 60 ] || { echo "seconds: 1 to 60"; exit 1; }
 [ "$(getprop sys.boot_completed)" = 1 ] || { echo "refusing: Android has not finished booting"; exit 1; }
 new_log() {
-  [ -d "$MEDIA/Downloads" ] || made=$MEDIA/Downloads
   mkdir -p "$LOGDIR"
   STAMP=$LOGDIR/$(date +%Y%m%d-%H%M%S).log
   : > "$STAMP"
   : > "$LATEST"
-  # let file managers and other apps read them (media_rw)
-  case "$LOGDIR" in "$MEDIA"/*)
-    chown 1023:1023 ${made:+"$made"} "$LOGDIR" "$STAMP" "$LATEST"
-    chmod 775 "$LOGDIR"
-    chmod 664 "$STAMP" "$LATEST" ;;
-  esac
 }
 header() { echo "$(date) sl-drm $mode ${secs}s on $(getprop ro.product.model), Android $(getprop ro.build.version.release), kernel $(uname -r)"; }
 composer() { getprop | sed -n 's/^\[init\.svc\.\(.*composer[^]]*\)\]: \[running\]$/\1/p' | head -n 1; }
@@ -38,6 +27,7 @@ case "$mode" in
     new_log
     { header; "$BIN" probe; echo "exit $?"; } 2>&1 | tee -a "$STAMP" | tee -a "$LATEST"
     sync
+    sh "$DIR/publish.sh" now
     exit 0 ;;
   log) exec cat "$LATEST" ;;
   take|steal) ;;
@@ -67,6 +57,7 @@ arm() { # arm SECONDS COMMANDS
   setsid sh -c "sleep $1; [ -e $ARMED ] || exit 0; echo 'backup timer fired' | tee -a $LATEST >> $SL_STAMP; $2; rm -f $ARMED; rmdir $LOCK" > /dev/null 2>&1 < /dev/null &
 }
 disarm() { rm -f "$ARMED"; }
+kernel_log() { echo "--- kernel display messages ---"; dmesg | grep -iE 'drm|sde|dsi|panel' | tail -n 60; }
 svc=$(composer)
 [ -n "$svc" ] || { echo "no running composer service found"; exit 1; }
 restore() {
@@ -75,6 +66,7 @@ restore() {
   setprop ctl.start zygote
   echo still-linux-drm > /sys/power/wake_unlock
 }
+echo "$SL_STAMP" > "$LOGDIR/unfinished" # removed when the run ends
 echo still-linux-drm > /sys/power/wake_lock
 
 if [ "$mode" = take ]; then
@@ -84,20 +76,23 @@ if [ "$mode" = take ]; then
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
   "$BIN" fill "$secs"; echo "exit $?"
+  kernel_log
   restore
   disarm
 else
   pid=$(getprop "init.svc_debug_pid.$svc")
   [ -n "$pid" ] || pid=$(pidof "$svc")
-  [ -n "$pid" ] || { echo "could not find the pid of $svc"; restore; exit 1; }
+  [ -n "$pid" ] || { echo "could not find the pid of $svc"; restore; rm -f "$LOGDIR/unfinished"; exit 1; }
   # if this script dies, the composer must not stay frozen
   arm $((secs + 15)) "kill -CONT $pid; echo still-linux-drm > /sys/power/wake_unlock"
   sync
   "$BIN" steal "$pid" "$secs"; echo "exit $?"
   kill -CONT "$pid"
-  # restart the display stack so Android redraws its own state
-  setprop ctl.restart "$svc"
+  # no composer restart: that soft reboots the phone
+  kernel_log
   echo still-linux-drm > /sys/power/wake_unlock
   disarm
 fi
+rm -f "$LOGDIR/unfinished"
 echo done
+setsid sh "$DIR/publish.sh" later > /dev/null 2>&1 < /dev/null &

@@ -24,7 +24,7 @@ static int io(int fd, unsigned long req, void *arg, const char *what) {
 
 struct screen { uint32_t conn, crtc; struct drm_mode_modeinfo mode; };
 
-/* List connectors; remember the first connected one and a CRTC for it. */
+/* List connectors; pick the built-in panel if there is one, and a CRTC for it. */
 static int find_screen(int fd, struct screen *s) {
   uint32_t crtcs[MAX], conns[MAX];
   struct drm_mode_card_res res = {0};
@@ -34,7 +34,7 @@ static int find_screen(int fd, struct screen *s) {
   res.crtc_id_ptr = P(crtcs);
   res.connector_id_ptr = P(conns);
   if (io(fd, DRM_IOCTL_MODE_GETRESOURCES, &res, "resources")) return -1;
-  int found = -1;
+  int found = -1, have_panel = 0;
   for (unsigned i = 0; i < res.count_connectors; i++) {
     static struct drm_mode_modeinfo modes[512];
     uint32_t encs[MAX], props[512];
@@ -51,8 +51,14 @@ static int find_screen(int fd, struct screen *s) {
            c.connection == 1 ? "connected" : "disconnected", c.count_modes);
     for (unsigned m = 0; m < c.count_modes; m++)
       printf("  mode %ux%u@%u\n", modes[m].hdisplay, modes[m].vdisplay, modes[m].vrefresh);
-    if (found == 0 || c.connection != 1 || !c.count_modes) continue;
-    for (unsigned e = 0; e < c.count_encoders && found; e++) {
+    /* virtual and writeback connectors report "connected" but light nothing */
+    if (c.connector_type == DRM_MODE_CONNECTOR_VIRTUAL ||
+        c.connector_type == 18 /* writeback */) continue;
+    int panel = c.connector_type == DRM_MODE_CONNECTOR_DSI ||
+                c.connector_type == DRM_MODE_CONNECTOR_eDP ||
+                c.connector_type == DRM_MODE_CONNECTOR_LVDS;
+    if (have_panel || (found == 0 && !panel) || c.connection != 1 || !c.count_modes) continue;
+    for (unsigned e = 0; e < c.count_encoders; e++) {
       struct drm_mode_get_encoder enc = {.encoder_id = c.encoder_id ? c.encoder_id : encs[e]};
       if (io(fd, DRM_IOCTL_MODE_GETENCODER, &enc, "encoder")) continue;
       for (unsigned k = 0; k < res.count_crtcs; k++)
@@ -61,6 +67,8 @@ static int find_screen(int fd, struct screen *s) {
           s->crtc = crtcs[k];
           s->mode = modes[0];
           found = 0;
+          have_panel = panel;
+          e = c.count_encoders; /* done with this connector */
           break;
         }
     }
@@ -100,6 +108,9 @@ static int fill(int fd, int seconds) {
   if (io(fd, DRM_IOCTL_MODE_ADDFB, &fb, "add framebuffer")) return 1;
   struct drm_mode_crtc old = {.crtc_id = s.crtc};
   io(fd, DRM_IOCTL_MODE_GETCRTC, &old, "get crtc");
+  /* keep the refresh rate already in use, if any */
+  if (old.mode_valid && old.mode.hdisplay == s.mode.hdisplay && old.mode.vdisplay == s.mode.vdisplay)
+    s.mode = old.mode;
   clear_planes(fd, s.crtc);
   struct drm_mode_crtc set = {.crtc_id = s.crtc, .fb_id = fb.fb_id, .mode = s.mode,
                               .mode_valid = 1, .set_connectors_ptr = P(&s.conn),
