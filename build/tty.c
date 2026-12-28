@@ -54,23 +54,26 @@ static void send_str(const char *s) { send_pty(s, strlen(s)); }
 
 /* ---- drawing ---- */
 
-static const unsigned short *glyph(uint32_t c) {
+static int glyph(uint32_t c) { /* index into font[], or -1 */
   int lo = 0, hi = sizeof font / sizeof *font - 1;
   while (lo <= hi) {
     int mid = (lo + hi) / 2;
-    if (font[mid].code == c) return font[mid].row;
+    if (font[mid].code == c) return mid;
     if (font[mid].code < c) lo = mid + 1; else hi = mid - 1;
   }
-  return c == '?' ? NULL : glyph('?');
+  return c == '?' ? -1 : glyph('?');
 }
 
-static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg) {
+/* span is 2 for a character that takes two cells */
+static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg, int span) {
   int x0 = SIDE + col * CW, y0 = TOP + row * CH;
-  const unsigned short *g = c && c != ' ' ? glyph(c) : NULL;
+  int g = c && c != ' ' ? glyph(c) : -1;
+  int ink = g < 0 ? 0 : (font[g].wide ? 2 : 1) * FONT_W; /* columns the glyph has */
   for (int y = 0; y < CH; y++) {
     uint32_t *line = k.px + (size_t)(y0 + y) * k.stride + x0;
-    unsigned bits = g ? g[y / SCALE] : 0;
-    for (int x = 0; x < CW; x++) line[x] = bits & (0x8000u >> (x / SCALE)) ? fg : bg;
+    unsigned bits = g < 0 ? 0 : font[g].row[y / SCALE];
+    for (int x = 0; x < CW * span; x++)
+      line[x] = x / SCALE < ink && bits & (0x80000000u >> (x / SCALE)) ? fg : bg;
   }
 }
 
@@ -98,8 +101,8 @@ static int menu_open, menu_at, buttons_mode;
 
 static void draw_text(int row, const char *s, uint32_t fg, uint32_t bg) {
   int col = 0;
-  for (; *s && col < cols; s++, col++) draw_char(col, row, (unsigned char)*s, fg, bg);
-  for (; col < cols; col++) draw_char(col, row, ' ', fg, bg);
+  for (; *s && col < cols; s++, col++) draw_char(col, row, (unsigned char)*s, fg, bg, 1);
+  for (; col < cols; col++) draw_char(col, row, ' ', fg, bg, 1);
 }
 
 static void redraw(void) {
@@ -112,7 +115,8 @@ static void redraw(void) {
       uint32_t fg = rgb(cell.fg), bg = rgb(cell.bg);
       int invert = cell.attrs.reverse ^
                    (cursor_shown && row == cursor.row && col == cursor.col);
-      draw_char(col, row, cell.chars[0], invert ? bg : fg, invert ? fg : bg);
+      draw_char(col, row, cell.chars[0], invert ? bg : fg, invert ? fg : bg,
+                cell.width == 2 && col + 1 < cols ? 2 : 1);
     }
   if (buttons_mode && !menu_open)
     draw_text(rows - 1, " Power: menu | hold both volume keys: quit", 0, 0x00b894);

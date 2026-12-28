@@ -63,7 +63,7 @@ For `take` and `steal`, duration is 1 to 60 seconds, default 10. If a run's scri
 - **Holding both volume keys for 2 seconds always quits.**
 - With `take`, quitting soft reboots the phone. Bluetooth keyboards are unlikely to work there, since Android's Bluetooth stops with it; use USB.
 - With `steal`, Android is left frozen behind the tty and may soft reboot itself on long runs. The tty then quits.
-- The screen is 50 columns by 53 rows. A larger SSH window will not match full-screen programs.
+- The screen is 50 columns by 57 rows. A larger SSH window will not match full-screen programs.
 
 ### Logs
 
@@ -89,4 +89,4 @@ Remove the module in Magisk. Keys and settings stay in `/data/adb/still-linux/`,
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE). The tty uses [libvterm](https://github.com/neovim/libvterm) (MIT) and the [Spleen](https://github.com/fcambus/spleen) font (BSD-2); their notices are included in the zip.
+GPL-3.0. See [LICENSE](LICENSE). The tty uses [libvterm](https://github.com/neovim/libvterm) (MIT) and FreeBSD's Gallant font (BSD); their notices are included in the zip.
