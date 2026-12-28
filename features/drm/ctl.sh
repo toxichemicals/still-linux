@@ -97,12 +97,11 @@ disarm() { rm -f "$ARMED"; }
 kernel_log() { echo "--- kernel display messages ---"; dmesg | grep -iE 'drm|sde|dsi|panel' | tail -n 60; }
 svc=$(composer)
 [ -n "$svc" ] || { echo "no running composer service found"; exit 1; }
-restore() {
-  setprop ctl.start "$svc"
-  setprop ctl.start surfaceflinger
-  setprop ctl.start zygote
-  echo still-linux-drm > /sys/power/wake_unlock
-}
+# Stop everything first: "start" does nothing to a half-dead framework that
+# Android restarted on its own, which leaves the boot animation looping.
+fresh="setprop ctl.stop zygote; setprop ctl.stop surfaceflinger; setprop ctl.stop $svc; sleep 2; setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote"
+android_back="$fresh; echo still-linux-drm > /sys/power/wake_unlock"
+restore() { eval "$android_back"; }
 echo "$SL_STAMP" > "$LOGDIR/unfinished" # removed when the run ends
 echo still-linux-drm > /sys/power/wake_lock
 
@@ -115,13 +114,14 @@ run_tty() { # run_tty [composer pid]
   if [ -n "$attached" ]; then "$BIN" tty "$input" "$secs" "$@" >&3; else "$BIN" tty "$input" "$secs" "$@"; fi
   echo "exit $?"
 }
-android_back="setprop ctl.start $svc; setprop ctl.start surfaceflinger; setprop ctl.start zygote; echo still-linux-drm > /sys/power/wake_unlock"
 limit=0; [ "$secs" = 0 ] || limit=$((secs + 30))
 
 if [ "$how" = take ]; then
   # backup restore in case this script dies
   if [ "$mode" = tty ]; then watch "$limit" "$android_back"; else arm $((secs + 30)) "$android_back"; fi
   sync
+  # without the display the framework hangs, and its watchdog restarts it
+  echo "stopping zygote"; setprop ctl.stop zygote; sleep 1
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
   if [ "$mode" = tty ]; then run_tty; else "$BIN" fill "$secs"; echo "exit $?"; fi
@@ -135,11 +135,17 @@ else
   # if this script dies, the composer must not stay frozen
   thaw="kill -CONT $pid; echo still-linux-drm > /sys/power/wake_unlock"
   if [ "$mode" = tty ]; then watch "$limit" "$thaw"; else arm $((secs + 15)) "$thaw"; fi
+  framework=$(pidof system_server)
   sync
   if [ "$mode" = tty ]; then run_tty "$pid"; else "$BIN" steal "$pid" "$secs"; echo "exit $?"; fi
   kill -CONT "$pid"
-  # no composer restart: that soft reboots the phone
+  # no composer restart after a clean run: that soft reboots the phone
   kernel_log
+  # but if Android began restarting itself underneath us, finish the job properly
+  if [ "$(pidof system_server)" != "$framework" ] || ! kill -0 "$pid" 2>/dev/null; then
+    echo "Android restarted during the run; restarting it cleanly"
+    eval "$fresh"
+  fi
   echo still-linux-drm > /sys/power/wake_unlock
   disarm
 fi

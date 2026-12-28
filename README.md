@@ -62,7 +62,7 @@ Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 | Command | What it does |
 |---|---|
 | `probe` | Lists connectors and modes. Changes nothing. |
-| `take [seconds]` | Stops Android's display stack, fills the screen teal, restarts Android's display. |
+| `take [seconds]` | Stops Android's framework and display stack, fills the screen teal, restarts Android's display. |
 | `steal [seconds]` | Borrows the composer's display handle, freezes the composer, fills the screen, unfreezes it. |
 | `tty take\|steal INPUT [seconds]` | A shell on the phone's screen. See [TTY](#tty). |
 | `log` | Prints the latest log. |
