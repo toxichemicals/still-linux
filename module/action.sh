@@ -1,0 +1,33 @@
+#!/system/bin/sh
+# Magisk's Action button: a menu driven by the volume keys.
+CTL=${0%/*}/features/ssh/ctl.sh
+
+key() { # prints up or down, fails after 30s without a key
+  end=$(($(date +%s) + 30))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    case "$(timeout 5 getevent -qlc 1 2>/dev/null)" in
+      *KEY_VOLUMEUP*DOWN*) echo up; return 0 ;;
+      *KEY_VOLUMEDOWN*DOWN*) echo down; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+sh "$CTL" status
+echo "Volume DOWN = next item, Volume UP = select"
+i=0
+while true; do
+  case $i in
+    0) label="Stop daemon"; cmd=stop ;;
+    1) label="Start daemon"; cmd=start ;;
+    2) label="Toggle start on boot"; cmd=boot ;;
+    3) label="Toggle login mode (key / password)"; cmd=login ;;
+    4) label="Change port (22 / 2222 / 8022)"; cmd=port ;;
+    5) label="Exit"; cmd= ;;
+  esac
+  echo "> $label"
+  k=$(key) || { echo "Timed out."; exit 0; }
+  if [ "$k" = down ]; then i=$(((i + 1) % 6)); continue; fi
+  [ -n "$cmd" ] || exit 0
+  sh "$CTL" "$cmd"
+done

@@ -55,4 +55,5 @@ $zig cc -target "$target" -O2 -fPIE -c "$here/compat.c" -o sl_compat.o
 printf '#include <stdlib.h>\n#include "%s"\n' "$here/compat.h" >> includes.h
 bins="sshd sshd-session sshd-auth ssh-keygen sftp-server scp"
 make -j"$(nproc)" LIBS="$(sed -n 's/^LIBS=//p' Makefile) $work/sl_compat.o" $bins
+$zig cc -target "$target" -O2 -static -s "$here/passwd.c" -o "$out/sl-passwd"
 for b in $bins; do install -m755 "$b" "$out/$b"; done

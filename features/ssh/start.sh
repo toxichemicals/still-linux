@@ -14,4 +14,8 @@ chmod 755 "$SSHD" "$KEYGEN"
 PID=$(cat "$DATA/sshd.pid" 2>/dev/null)
 [ -n "$PID" ] && grep -q sshd "/proc/$PID/cmdline" 2>/dev/null && kill "$PID" && sleep 1
 [ -f "$DATA/host_ed25519" ] || "$KEYGEN" -q -t ed25519 -N '' -f "$DATA/host_ed25519"
-"$SSHD" -f "$MODDIR/features/ssh/sshd_config" -E "$DATA/sshd.log" || log "sshd failed to start"
+PORT=$(cat "$DATA/port" 2>/dev/null || echo 22)
+PW=no ROOT=prohibit-password
+[ "$(cat "$DATA/login" 2>/dev/null)" = password ] && PW=yes ROOT=yes
+"$SSHD" -f "$MODDIR/features/ssh/sshd_config" -p "$PORT" \
+  -o PasswordAuthentication=$PW -o PermitRootLogin=$ROOT -E "$DATA/sshd.log" || log "sshd failed to start"

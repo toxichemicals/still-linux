@@ -1,9 +1,6 @@
-Port 8022
 HostKey /data/adb/still-linux/ssh/host_ed25519
 AuthorizedKeysFile /data/adb/still-linux/ssh/authorized_keys
 PidFile /data/adb/still-linux/ssh/sshd.pid
-PermitRootLogin prohibit-password
-PasswordAuthentication no
 KbdInteractiveAuthentication no
 # Android owns /data as "system", which StrictModes would reject.
 StrictModes no

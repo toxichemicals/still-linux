@@ -14,5 +14,6 @@ mkdir -p "$LIVE"
 rm -rf "$LIVE/features" # a running binary cannot be overwritten
 cp -r "$MODPATH/features" "$LIVE/"
 chmod 755 "$LIVE"/features/ssh/bin/*
-sh "$LIVE/features/ssh/start.sh" "$LIVE"
-ui_print "- SSH started on port 8022 (details: /data/adb/still-linux/log)"
+cp "$MODPATH/action.sh" "$LIVE/"
+sh "$LIVE/features/ssh/ctl.sh" start
+ui_print "- Control SSH with the Action button (after one reboot)"
