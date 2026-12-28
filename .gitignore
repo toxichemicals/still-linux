@@ -1,0 +1,7 @@
+dist/
+artifacts/
+*.tar.zst
+authorized_keys
+host_*
+id_*
+*.pem

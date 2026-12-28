@@ -1,0 +1,23 @@
+name=still-linux
+exec=inline
+final=dist
+
+dep-on-pkg-apt=zip
+dep-on-pkg-pacman=zip
+dep-on-command=zip
+
+inscript {
+set -eu
+# Local builds use ./artifacts, --deploy builds get the zip sent back to you.
+out="${TAPEPACK_ARTIFACTS:-$PWD/artifacts}"
+rm -rf dist
+mkdir -p dist/stage "$out"
+cp -r module/. dist/stage/
+mkdir -p dist/stage/features
+cp -r features/. dist/stage/features/
+cp LICENSE dist/stage/
+(cd dist/stage && zip -qr ../still-linux.zip .)
+rm -rf dist/stage
+cp dist/still-linux.zip "$out/"
+echo "==> module zip: $out/still-linux.zip"
+}
