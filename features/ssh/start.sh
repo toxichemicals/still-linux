@@ -10,5 +10,8 @@ mkdir -p /data/adb/still-linux/root /data/adb/still-linux/empty
 chmod 700 /data/adb/still-linux/root
 chmod 755 /data/adb/still-linux/empty
 chmod 755 "$SSHD" "$KEYGEN"
+# replace a running listener; open sessions stay connected
+PID=$(cat "$DATA/sshd.pid" 2>/dev/null)
+[ -n "$PID" ] && grep -q sshd "/proc/$PID/cmdline" 2>/dev/null && kill "$PID" && sleep 1
 [ -f "$DATA/host_ed25519" ] || "$KEYGEN" -q -t ed25519 -N '' -f "$DATA/host_ed25519"
 "$SSHD" -f "$MODDIR/features/ssh/sshd_config" -E "$DATA/sshd.log" || log "sshd failed to start"
