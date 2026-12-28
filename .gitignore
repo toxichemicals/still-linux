@@ -6,3 +6,5 @@ host_*
 id_*
 *.pem
 .cache/
+*.zip
+.tape_*.sh
