@@ -2,7 +2,9 @@
 
 It's a phone, but it's still Linux. A Magisk module, starting with SSH at boot.
 
-**Status:** skeleton. The OpenSSH binaries are not bundled yet.
+**Status:** SSH (static OpenSSH for aarch64, port 8022, ed25519 keys only). Untested on real hardware.
+
+The build fetches the newest signed OpenSSH release and cross-compiles it with zig and musl, no NDK. RSA keys are not supported (built without OpenSSL).
 
 ## Build
 

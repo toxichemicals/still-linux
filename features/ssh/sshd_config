@@ -5,3 +5,6 @@ PidFile /data/adb/still-linux/ssh/sshd.pid
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+# Android owns /data as "system", which StrictModes would reject.
+StrictModes no
+Subsystem sftp internal-sftp

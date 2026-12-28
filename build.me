@@ -2,9 +2,9 @@ name=still-linux
 exec=inline
 final=dist
 
-dep-on-pkg-apt=zip
-dep-on-pkg-pacman=zip
-dep-on-command=zip
+dep-on-pkg-apt=python3-venv curl gnupg make zip
+dep-on-pkg-pacman=python curl gnupg make zip
+dep-on-command=python3 curl gpg make zip
 
 inscript {
 set -eu
@@ -16,6 +16,7 @@ cp -r module/. dist/stage/
 mkdir -p dist/stage/features
 cp -r features/. dist/stage/features/
 cp LICENSE dist/stage/
+sh build/openssh.sh dist/stage/features/ssh/bin
 (cd dist/stage && zip -qr ../still-linux.zip .)
 rm -rf dist/stage
 cp dist/still-linux.zip "$out/"
