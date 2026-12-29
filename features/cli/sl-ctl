@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # sl-ctl: control still-linux from any shell. Uses su when not already root.
 FEATURES=/data/adb/modules/still-linux/features
+LOGRUN=$FEATURES/log-run.sh
 usage() {
   echo "usage: sl-ctl ssh start|stop|status|boot|login|passwd|port [number]"
   echo "       sl-ctl drm probe|take|steal|log [seconds]"
@@ -8,7 +9,7 @@ usage() {
   echo "       sl-ctl drm test touch [seconds] [steal|take]"
   echo "       sl-ctl distro list|install|use|enter|run|stop|remove [...]"
   echo "       sl-ctl distro-tty-auto-enter [on|off]"
-  echo "       sl-ctl net setup|on|off|status"
+  echo "       sl-ctl net setup|on|off|status|takeover"
   exit 1
 }
 case "$1" in
@@ -16,9 +17,9 @@ case "$1" in
   distro-tty-auto-enter) CTL=$FEATURES/distro/ctl.sh; shift; set -- tty-auto-enter "$@" ;;
   *) usage ;;
 esac
-if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$CTL" "$@"; fi
+if [ "$(id -u)" = 0 ]; then exec /system/bin/sh "$LOGRUN" "$CTL" "$@"; fi
 # arguments end up in a root command line, so allow plain words only
 for a in "$@"; do
   case "$a" in *[!a-z0-9-]*) echo "run this from a root shell to pass: $a"; exit 1 ;; esac
 done
-exec su -c "/system/bin/sh $CTL $*"
+exec su -c "/system/bin/sh $LOGRUN $CTL $*"

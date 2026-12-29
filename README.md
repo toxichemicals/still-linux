@@ -14,7 +14,7 @@ It's a phone, but it's still Linux. A Magisk module for aarch64 Android.
 
 Volume DOWN moves to the next item, Volume UP selects. The menu times out after 30 seconds.
 
-It can start or stop SSH, toggle start on boot, switch login mode, change the port, enable `sl-ctl`, probe the screen and take over the screen for 10 seconds.
+It can start or stop SSH, toggle start on boot, switch login mode, change the port, enable `sl-ctl`, probe the screen, capture a screenshot, copy Bash and SL debug logs, and take over the screen for 10 seconds.
 
 ## sl-ctl
 
@@ -45,7 +45,7 @@ Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 
 `sl-sh` comes with `sl-ctl`; without it, use `sl-ctl distro enter`. Over SSH, `ssh -t root@PHONE_IP sl-sh` goes straight in.
 
-- The tty opens Android's shell; run `sl-sh` there to enter a distro. `sl-ctl distro-tty-auto-enter on` makes it open in the default distro instead (off by default). If the distro cannot start, you still get Android's shell.
+- The tty opens Android's shell; run `sl-sh` there to enter a distro. `sl-ctl distro-tty-auto-enter on` makes it open in the default distro instead (off by default). If the distro cannot start, you still get Android's shell. In the TTY, press Power to open its menu; it includes screenshot capture and copying available Bash/SL logs into `/sdcard/Download/sl-logs/`.
 - Each running distro has its own mount namespace, shared by all its shells. `stop` kills everything in it.
 - Shared storage is at `/sdcard`. Deleting files there deletes your real files.
 - Processes and network are shared with Android. There is no systemd.
@@ -112,16 +112,16 @@ Install the packages before starting the tty, since the network may drop with An
 
 ### Wi-Fi fallback
 
-Untested on hardware. Run `sl-ctl net setup` once and enter your network. During `take`, if `wlan0` loses its address, still-linux connects with its own `wpa_supplicant` and DHCP, then stops them before Android comes back. The password is stored in plain text, readable by root only, in `/data/adb/still-linux/net/`. WPA2 and open networks only. The phone's IP address may change.
+During `sl-drm tty take`, Android's Wi-Fi framework and NetworkStack keep managing association and DHCP; SL-Net asks Android to keep Wi-Fi enabled and monitors `netd`, routes, and the interface state. It does not start a second supplicant or DHCP client. For other `take` modes, run `sl-ctl net setup` once to configure SL-Net's recovery fallback if `wlan0` loses its address. The password is stored in plain text, readable by root only, in `/data/adb/still-linux/net/`. WPA2 and open networks only. The phone's IP address may change.
 
 ### Logs
 
-Logs are written to `/data/adb/still-linux/drm-logs/` and copied to `/storage/emulated/0/sl-drm/`:
+SL utility output is logged under `/sdcard/Download/sl-logs/`:
 
-- `latest-log.txt`: the most recent run
-- `YYYYMMDD-HHMMSS.log`: one per run
+- `latest-log.txt`: the most recent command or screen takeover
+- `YYYYMMDD-HHMMSS-log.txt`: timestamped command and takeover logs
 
-The copy happens after a run, or at the next boot if the phone rebooted. In that case the log also gets the boot reason and, where the kernel provides it, the end of the previous kernel log. Copy failures are noted in `drm-logs/publish-error.txt`.
+Screen takeover logs are kept under `/data/adb/still-linux/drm-logs/` as a backup and copied to shared storage after a run, or at the next boot if the phone rebooted. In that case the log also gets the boot reason and, where the kernel provides it, the end of the previous kernel log. Copy failures are noted in `drm-logs/publish-error.txt`.
 
 ## Build
 

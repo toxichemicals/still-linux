@@ -3,7 +3,17 @@ MODDIR=$1
 DATA=/data/adb/still-linux/ssh
 SSHD=$MODDIR/features/ssh/bin/sshd
 KEYGEN=$MODDIR/features/ssh/bin/ssh-keygen
-log() { echo "$(date) ssh: $*" >> /data/adb/still-linux/log; }
+LOGDIR=/sdcard/Download/sl-logs
+log() {
+  line="$(date) ssh: $*"
+  stamp=$(date +%Y%m%d-%H%M%S)
+  if mkdir -p "$LOGDIR" 2>/dev/null; then
+    echo "$line" >> "$LOGDIR/$stamp-log.txt"
+    echo "$line" >> "$LOGDIR/latest-log.txt"
+  else
+    echo "$line" >&2
+  fi
+}
 
 [ -f "$SSHD" ] || { log "sshd missing from module"; exit 0; }
 mkdir -p /data/adb/still-linux/root /data/adb/still-linux/empty

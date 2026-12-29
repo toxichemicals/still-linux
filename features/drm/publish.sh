@@ -2,7 +2,7 @@
 # Copy sl-drm logs to shared storage. publish.sh now|later|boot
 # The originals stay in /data/adb, which works even when Android's display is down.
 SRC=/data/adb/still-linux/drm-logs
-DST=/storage/emulated/0/sl-drm
+DST=/sdcard/Download/sl-logs
 
 if [ "$1" = boot ] && [ -f "$SRC/unfinished" ]; then
   # the phone rebooted during a run: keep what the kernel remembers about it
@@ -24,7 +24,7 @@ i=0
 while [ "$i" -lt "$tries" ]; do
   # Android/ only shows up once storage is mounted and unlocked
   if [ -d /storage/emulated/0/Android ] &&
-    err=$({ mkdir -p "$DST" && cp "$SRC"/*.log "$SRC/latest-log.txt" "$DST/"; } 2>&1); then
+    err=$({ mkdir -p "$DST" && cp "$SRC"/*-log.txt "$SRC/latest-log.txt" "$DST/"; } 2>&1); then
     echo "Logs copied to $DST"
     exit 0
   fi

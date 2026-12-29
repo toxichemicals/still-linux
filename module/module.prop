@@ -1,6 +1,6 @@
 id=still-linux
 name=still-linux
-version=v0.11.0
-versionCode=20
+version=v0.11.6
+versionCode=26
 author=toxichemicals
 description=It's a phone, but it's still Linux. Starting with SSH at boot.

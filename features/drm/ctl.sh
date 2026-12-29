@@ -4,7 +4,7 @@
 # sl-drm test touch [seconds] [steal|take]
 DIR=$(cd "${0%/*}" && pwd)
 BIN=$DIR/bin/sl-drm-bin
-# written here first; publish.sh copies them to /storage/emulated/0/sl-drm
+# written here first; publish.sh copies them to /sdcard/Download/sl-logs
 LOGDIR=/data/adb/still-linux/drm-logs
 LATEST=$LOGDIR/latest-log.txt
 # one takeover at a time; /dev is emptied by a reboot
@@ -47,7 +47,7 @@ fi
 [ "$(getprop sys.boot_completed)" = 1 ] || { echo "refusing: Android has not finished booting"; exit 1; }
 new_log() {
   mkdir -p "$LOGDIR"
-  STAMP=$LOGDIR/$(date +%Y%m%d-%H%M%S).log
+  STAMP=$LOGDIR/$(date +%Y%m%d-%H%M%S)-log.txt
   : > "$STAMP"
   rm -f "$LATEST" # may be a hard link to an older log
   : > "$LATEST"
@@ -133,9 +133,11 @@ if [ "$how" = take ]; then
   sync
   echo "stopping surfaceflinger"; setprop ctl.stop surfaceflinger; sleep 2
   echo "stopping $svc"; setprop ctl.stop "$svc"; sleep 2; sync
-  # reconnect Wi-Fi ourselves if Android drops it (see sl-ctl net)
+  # Own Wi-Fi, DHCP and DNS throughout a tty take. Other take modes retain
+  # the recovery watcher, which waits for Android to drop its lease.
   chmod 755 "$DIR/../net/dhcp.sh"
-  setsid sh "$DIR/../net/ctl.sh" watch >> "$SL_STAMP" 2>&1 < /dev/null 3>&- &
+  if [ "$mode" = tty ] && [ "$how" = take ]; then netcmd=takeover; else netcmd=watch; fi
+  setsid sh "$DIR/../net/ctl.sh" "$netcmd" >> "$SL_STAMP" 2>&1 < /dev/null 3>&- &
   case "$mode" in
     tty) run_tty ;;
     test) "$BIN" touch "$secs"; echo "exit $?" ;;

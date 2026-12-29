@@ -31,8 +31,11 @@ else
   gpg -q --import release-key.asc
   gpg --status-fd 1 --verify "$tar.asc" "$tar" 2>/dev/null | grep -q "VALIDSIG.*$fpr" ||
     { echo "error: bad signature on $tar"; exit 1; }
-  rm -rf "openssh-$ver"; tar xzf "$tar"
-  src=$cache/openssh-$ver
+  top=$(tar tzf "$tar" | sed -n '1{s,/.*,,;p}')
+  [ -n "$top" ] || { echo "error: empty source archive: $tar"; exit 1; }
+  rm -rf "$top"; tar xzf "$tar"
+  src=$cache/$top
+  [ -d "$src" ] || { echo "error: extracted source directory not found: $src"; exit 1; }
 fi
 
 work=$cache/work-$target

@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -94,12 +95,14 @@ static uint32_t rgb(VTermColor c) {
 }
 
 /* The menu driven by the phone's buttons. Power opens it in every mode. */
-enum { CLOSE, TYPE, KILL, OSK, EXIT, REBOOT, POWEROFF };
+enum { CLOSE, TYPE, KILL, OSK, SCREENSHOT, COPYLOGS, EXIT, REBOOT, POWEROFF };
 static struct { const char *label; int action; const char *input; } menu[] = {
   {"Close menu", CLOSE, NULL},
   {"Show system (uname -a)", TYPE, "uname -a\n"},
   {"Show date", TYPE, "date\n"},
   {"Show network (ip addr)", TYPE, "ip -4 addr\n"},
+  {"Capture screenshot", SCREENSHOT, NULL},
+  {"Copy Bash and SL logs", COPYLOGS, NULL},
   {"List / (ls /)", TYPE, "ls /\n"},
   {"Memory (free -h)", TYPE, "free -h\n"},
   {"Kernel log (dmesg | tail)", TYPE, "dmesg | tail -n 20\n"},
@@ -114,6 +117,7 @@ static struct { const char *label; int action; const char *input; } menu[] = {
 };
 #define ITEMS (int)(sizeof menu / sizeof *menu)
 static int menu_open, menu_at, confirm, osk_on;
+static char notice[128];
 
 /* While a compositor runs, typing into the hidden shell is no use. */
 static int shown(int i) {
@@ -206,7 +210,7 @@ static void redraw(void) {
     }
   /* in the bottom margin, so it covers none of the terminal */
   if (osk_on) draw_keys();
-  else draw_text(rows, "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
+  else draw_text(rows, notice[0] ? notice : "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
   if (menu_open) {
     draw_text(0, " Volume: move    Power: select", 0, 0x00b894);
     for (int i = 0, row = 1; i < ITEMS; i++) {
@@ -524,6 +528,62 @@ static void reboot_phone(const char *flag) {
   }
 }
 
+static int save_screenshot(char *path, size_t path_size) {
+  time_t t = time(NULL);
+  struct tm tm;
+  if (!localtime_r(&t, &tm) ||
+      !strftime(path, path_size, "/sdcard/Download/sl-logs/%Y%m%d-%H%M%S-screenshot.bmp", &tm))
+    return -1;
+  mkdir("/sdcard/Download/sl-logs", 0775);
+  FILE *f = fopen(path, "wb");
+  if (!f) return -1;
+  unsigned row = (k.w * 3 + 3) & ~3u;
+  unsigned size = 54 + row * k.h;
+  unsigned char h[54] = {'B','M'};
+  h[2] = size; h[3] = size >> 8; h[4] = size >> 16; h[5] = size >> 24;
+  h[10] = 54; h[14] = 40;
+  h[18] = k.w; h[19] = k.w >> 8; h[20] = k.w >> 16; h[21] = k.w >> 24;
+  h[22] = k.h; h[23] = k.h >> 8; h[24] = k.h >> 16; h[25] = k.h >> 24;
+  h[26] = 1; h[28] = 24;
+  h[34] = (row * k.h); h[35] = (row * k.h) >> 8;
+  h[36] = (row * k.h) >> 16; h[37] = (row * k.h) >> 24;
+  if (fwrite(h, 1, sizeof h, f) != sizeof h) { fclose(f); unlink(path); return -1; }
+  unsigned char pad[3] = {0};
+  unsigned padding = row - k.w * 3;
+  for (int y = k.h - 1; y >= 0; y--) {
+    for (int x = 0; x < k.w; x++) {
+      uint32_t px = k.px[(size_t)y * k.stride + x];
+      unsigned char bgr[3] = {px, px >> 8, px >> 16};
+      if (fwrite(bgr, 1, 3, f) != 3) { fclose(f); unlink(path); return -1; }
+    }
+    if (padding && fwrite(pad, 1, padding, f) != padding) { fclose(f); unlink(path); return -1; }
+  }
+  if (fclose(f)) { unlink(path); return -1; }
+  return 0;
+}
+
+static void run_debug_action(const char *action, const char *arg, const char *success) {
+  pid_t pid = fork();
+  if (!pid) {
+    if (arg)
+      execl("/system/bin/sh", "sh", "/data/adb/modules/still-linux/features/cli/debug.sh",
+            action, arg, (char *)NULL);
+    else
+      execl("/system/bin/sh", "sh", "/data/adb/modules/still-linux/features/cli/debug.sh",
+            action, (char *)NULL);
+    _exit(127);
+  }
+  int status = -1;
+  if (pid > 0) waitpid(pid, &status, 0);
+  if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    snprintf(notice, sizeof notice, "%s", success);
+  } else {
+    snprintf(notice, sizeof notice, "Debug action failed; check sl-logs/latest-log.txt");
+  }
+  dirty = 1;
+  redraw();
+}
+
 static void select_item(void) {
   int action = menu[menu_at].action;
   if (action >= EXIT && !confirm) { confirm = 1; return; }
@@ -532,6 +592,24 @@ static void select_item(void) {
     case TYPE: send_str(menu[menu_at].input); hide_menu(); break;
     case KILL: seat_evict(); break;
     case OSK: hide_menu(); set_osk(!osk_on); break;
+    case SCREENSHOT: {
+      char path[128];
+      hide_menu();
+      redraw(); /* flush the menu-free TTY frame before saving it */
+      if (save_screenshot(path, sizeof path)) {
+        snprintf(notice, sizeof notice, "Screenshot failed; check sl-logs/latest-log.txt");
+        dirty = 1;
+        redraw();
+      } else {
+        run_debug_action("record-screenshot", path,
+                         "Screenshot saved: /sdcard/Download/sl-logs");
+      }
+      break;
+    }
+    case COPYLOGS:
+      hide_menu();
+      run_debug_action("copy-shell-logs", NULL, "Bash and SL logs copied under sl-logs");
+      break;
     case EXIT: quit = 1; break;
     case REBOOT: reboot_phone(NULL); hide_menu(); break;
     case POWEROFF: reboot_phone("-p"); hide_menu(); break;
