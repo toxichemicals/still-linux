@@ -9,7 +9,7 @@ usage() {
   echo "       sl-ctl drm test touch [seconds] [steal|take]"
   echo "       sl-ctl distro list|install|use|enter|run|stop|remove [...]"
   echo "       sl-ctl distro-tty-auto-enter [on|off]"
-  echo "       sl-ctl net setup|on|off|status|takeover"
+  echo "       sl-ctl net setup|on|off|status"
   exit 1
 }
 case "$1" in

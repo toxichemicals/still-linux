@@ -45,8 +45,11 @@ Real Debian, Arch and Alpine userlands, as root, on Android's kernel.
 
 `sl-sh` comes with `sl-ctl`; without it, use `sl-ctl distro enter`. Over SSH, `ssh -t root@PHONE_IP sl-sh` goes straight in.
 
-- The tty opens Android's shell; run `sl-sh` there to enter a distro. `sl-ctl distro-tty-auto-enter on` makes it open in the default distro instead (off by default). If the distro cannot start, you still get Android's shell. In the TTY, press Power to open its menu; it includes screenshot capture and copying available Bash/SL logs into `/sdcard/Download/sl-logs/`.
+- BoxD prints its startup status, then opens Bash from `/data/adb/still-linux/root/bin/bash` when present, with Android's shell as a fallback. Run `sl-sh` to enter a distro. `sl-ctl distro-tty-auto-enter on` starts the default distro directly instead (off by default); if it cannot start, the TTY falls back to Android's shell. In the TTY, press Power to open its menu; it includes screenshot capture and copying available Bash/SL logs into `/sdcard/Download/sl-logs/`.
+- Pinch two fingers on the screen to change TTY font size. Spreading increases the font; pinching in decreases it. The terminal dimensions update with the font, and the size stays between 0.75x and 3x. The onscreen keyboard keeps its own fixed size.
+- A status strip at the top shows Wi-Fi link, default route, reachability of `9.9.9.9`, SL-Net guardian state, and whether `/sdcard/Download` is writable. It distinguishes mounted-but-locked storage from a lost mount. Reachability is checked asynchronously about every ten seconds.
 - Each running distro has its own mount namespace, shared by all its shells. `stop` kills everything in it.
+- The TTY starts BoxD in userland mode before opening its shell. BoxD loads `*.serv` definitions from the module's `services/` directory, `/data/adb/still-linux/services/`, and `/sdcard/SL/services/` in that order; later definitions override earlier ones with the same name. Enabled services start before the shell, autorestarting services are relaunched, and services stop when the shell exits. BoxD does not run as PID 1 or mount filesystems.
 - Shared storage is at `/sdcard`. Deleting files there deletes your real files.
 - Processes and network are shared with Android. There is no systemd.
 - Alpine is bundled, with its signature checked at build time. Debian (trixie) and Arch come from images.linuxcontainers.org over HTTPS with a checksum, not a signature.
@@ -89,6 +92,7 @@ The onscreen keyboard types into the tty by touch in any input mode. It has Esc,
 
 - The time limit is optional. Without one the tty runs until you type `exit`.
 - **Holding both volume keys for 2 seconds always quits.**
+- The TTY temporarily disables Android's screen timeout and restores the prior setting when it exits. If Android reboots during a session, the Magisk service restores it after boot.
 - With `take`, quitting soft reboots the phone. Bluetooth keyboards are unlikely to work there, since Android's Bluetooth stops with it; use USB.
 - With `steal`, Android is left frozen behind the tty and may soft reboot itself on long runs. The tty then quits.
 - The screen is 50 columns by 57 rows. A larger SSH window will not match full-screen programs.
@@ -110,9 +114,9 @@ Untested on hardware. To try Weston in Debian, start `sl-ctl drm tty take keys 3
 
 Install the packages before starting the tty, since the network may drop with Android stopped.
 
-### Wi-Fi fallback
+### Wi-Fi (SL-Net)
 
-During `sl-drm tty take`, Android's Wi-Fi framework and NetworkStack keep managing association and DHCP; SL-Net asks Android to keep Wi-Fi enabled and monitors `netd`, routes, and the interface state. It does not start a second supplicant or DHCP client. For other `take` modes, run `sl-ctl net setup` once to configure SL-Net's recovery fallback if `wlan0` loses its address. The password is stored in plain text, readable by root only, in `/data/adb/still-linux/net/`. WPA2 and open networks only. The phone's IP address may change.
+Run `sl-ctl net setup` or `sl-ctl net on` to enable the Android Wi-Fi guardian. It does not store Wi-Fi credentials or replace Android's network stack. When the TTY opens, BoxD starts SL-Net, which leaves Android's supplicant and routing in control and asks Android to re-enable Wi-Fi if the `wlan0` route disappears. Run `sl-ctl net status` for guardian state, Android service state, routes, and the service log. The phone's IP address may change.
 
 ### Logs
 

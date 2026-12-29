@@ -1,0 +1,5 @@
+enabled=n
+autorestart=y
+shell=/system/bin/sh
+path=/system/bin:/system/xbin:/vendor/bin:/data/adb/magisk
+exec=/system/bin/sh /data/adb/modules/still-linux/features/net/ctl.sh daemon

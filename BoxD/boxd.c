@@ -50,8 +50,124 @@ int service_count = 0;
 pthread_mutex_t services_lock = PTHREAD_MUTEX_INITIALIZER;
 char journals_dir[256];
 char base_dir[256];
+static volatile sig_atomic_t userland_shutdown = 0;
+static volatile sig_atomic_t userland_shell_pid = 0;
 int start_service_recursive(Service* s, int client_fd, char visited[][128], int depth);
 int stop_service_recursive(Service* s, int client_fd);
+void parse_service_file(const char* filepath, Service* s);
+
+static void load_service_dir(const char *dirpath) {
+    DIR *d = opendir(dirpath);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t len = strlen(ent->d_name);
+        if (len < 6 || strcmp(ent->d_name + len - 5, ".serv") != 0) continue;
+        char filepath[512];
+        snprintf(filepath, sizeof(filepath), "%s/%s", dirpath, ent->d_name);
+        char name[128];
+        size_t n = len - 5;
+        if (n >= sizeof(name)) n = sizeof(name) - 1;
+        memcpy(name, ent->d_name, n); name[n] = 0;
+        int idx = -1;
+        for (int i = 0; i < service_count; i++) if (!strcmp(services[i].name, name)) { idx = i; break; }
+        if (idx < 0) {
+            if (service_count >= MAX_SERVICES) continue;
+            idx = service_count++;
+        }
+        Service *s = &services[idx];
+        memset(s, 0, sizeof(*s));
+        snprintf(s->name, sizeof(s->name), "%s", name);
+        snprintf(s->file_path, sizeof(s->file_path), "%s", filepath);
+        s->enabled = 1;
+        parse_service_file(filepath, s);
+    }
+    closedir(d);
+}
+
+static void userland_signal_handler(int sig) {
+    userland_shutdown = sig;
+    pid_t shell_pid = (pid_t)userland_shell_pid;
+    if (shell_pid > 0) kill(-shell_pid, SIGTERM);
+}
+
+static int run_userland_tty(const char *shell, char **service_dirs, int ndirs, const char *journal_root) {
+    if (!shell || !*shell) shell = "/system/bin/bash";
+    if (journal_root && *journal_root) snprintf(base_dir, sizeof(base_dir), "%s", journal_root);
+    else snprintf(base_dir, sizeof(base_dir), "/data/adb/still-linux/boxd");
+    mkdir(base_dir, 0755);
+    snprintf(journals_dir, sizeof(journals_dir), "%s/journals", base_dir);
+    mkdir(journals_dir, 0755);
+    for (int i = 0; i < ndirs; i++) load_service_dir(service_dirs[i]);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = userland_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    puts("BoxD userland startup");
+    printf("Loaded %d service definition(s)\n", service_count);
+    for (int i = 0; i < service_count; i++) {
+        if (!services[i].enabled) continue;
+        printf("Starting %s... ", services[i].name);
+        char visited[128][128] = {{0}};
+        start_service_recursive(&services[i], STDOUT_FILENO, visited, 0);
+    }
+    printf("Starting shell: %s\n", shell);
+
+    pid_t child = fork();
+    if (child == 0) {
+        signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL); signal(SIGINT, SIG_DFL);
+        setpgid(0, 0);
+        tcsetpgrp(STDIN_FILENO, getpid());
+        setenv("TERM", "xterm-256color", 1);
+        execl(shell, shell, "-i", (char *)NULL);
+        dprintf(STDERR_FILENO, "BoxD: cannot start shell %s: %s\n", shell, strerror(errno));
+        _exit(127);
+    }
+    if (child < 0) {
+        perror("BoxD: fork shell");
+    } else {
+        userland_shell_pid = child;
+        setpgid(child, child);
+        tcsetpgrp(STDIN_FILENO, child);
+        int status = 0;
+        int shell_done = 0;
+        while (!shell_done) {
+            pid_t waited = waitpid(-1, &status, WNOHANG);
+            if (waited == child) {
+                shell_done = 1;
+                continue;
+            }
+            if (waited > 0) {
+                for (int i = 0; i < service_count; i++) {
+                    Service *s = &services[i];
+                    if (s->pid != waited) continue;
+                    s->pid = 0; s->running = 0;
+                    if (s->enabled && s->autorestart && !userland_shutdown) {
+                        printf("Service %s exited; restarting...\n", s->name);
+                        sleep(1);
+                        char visited[128][128] = {{0}};
+                        start_service_recursive(s, STDOUT_FILENO, visited, 0);
+                    }
+                    break;
+                }
+            } else if (waited < 0 && errno == ECHILD) {
+                break;
+            }
+            usleep(100000);
+        }
+        tcsetpgrp(STDIN_FILENO, getpgrp());
+        userland_shell_pid = 0;
+    }
+
+    puts("Stopping userland services...");
+    for (int i = service_count - 1; i >= 0; i--) if (services[i].running) stop_service_recursive(&services[i], STDOUT_FILENO);
+    return child < 0 ? 1 : 0;
+}
 
 // --- Initramfs stage: find real root, mount it, switch_root into it ---
 static int cmdline_get(const char* key, char* out, size_t n) {
@@ -795,12 +911,21 @@ int main(int argc, char* argv[]) {
 
     strcpy(base_dir, (getpid() == 1) ? "/services" : ".");
     int custom_port = PORT;
+    int userland = 0, ndirs = 0;
+    char *service_dirs[16];
+    const char *tty_shell = NULL, *journal_root = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "--user") == 0) {}
         else if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dir") == 0) && i + 1 < argc) strcpy(base_dir, argv[++i]);
         else if ((strcmp(argv[i], "-C") == 0 || strcmp(argv[i], "--port") == 0) && i + 1 < argc) custom_port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--userland-tty")) userland = 1;
+        else if (!strcmp(argv[i], "--tty-shell") && i + 1 < argc) tty_shell = argv[++i];
+        else if (!strcmp(argv[i], "--journal-dir") && i + 1 < argc) journal_root = argv[++i];
+        else if (!strcmp(argv[i], "--services-dir") && i + 1 < argc && ndirs < 16) service_dirs[ndirs++] = argv[++i];
     }
+
+    if (userland) return run_userland_tty(tty_shell, service_dirs, ndirs, journal_root);
 
     initialize_mounts();
 

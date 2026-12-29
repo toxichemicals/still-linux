@@ -10,6 +10,8 @@ min=10.6p2 # older releases have a password bypass on musl (CVE-2026-123158)
 mirror=https://cdn.openbsd.org/pub/OpenBSD/OpenSSH
 fpr=7168B983815A5EEF59A4ADFD2A3F414E736060BA # OpenSSH release key
 mkdir -p "$cache"; cd "$cache"
+mkdir -p "$cache/zig-global" "$cache/zig-local"
+export ZIG_GLOBAL_CACHE_DIR="$cache/zig-global" ZIG_LOCAL_CACHE_DIR="$cache/zig-local"
 
 [ -x "zig-$zigver/bin/python" ] || python3 -m venv "zig-$zigver"
 "zig-$zigver/bin/pip" install -q "ziglang==$zigver"

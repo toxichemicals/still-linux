@@ -7,14 +7,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/magic.h>
 #include <poll.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -29,9 +32,12 @@
 #define SEAT_DIR "/dev/still-linux"
 #define SEAT_SOCK SEAT_DIR "/seatd.sock"
 
-#define SCALE 2
-#define CW (FONT_W * SCALE)
-#define CH (FONT_H * SCALE)
+static float font_scale = 2.0f;
+#define CW ((int)(FONT_W * font_scale + 0.5f))
+#define CH ((int)(FONT_H * font_scale + 0.5f))
+#define OSK_SCALE 2.0f
+#define KCW ((int)(FONT_W * OSK_SCALE + 0.5f))
+#define KCH ((int)(FONT_H * OSK_SCALE + 0.5f))
 #define TOP 120 /* stay clear of the camera hole and rounded corners */
 #define BOTTOM 48
 #define SIDE 10
@@ -42,6 +48,12 @@ static VTerm *vt;
 static VTermScreen *screen;
 static VTermPos cursor;
 static int master = -1, rows, cols, dirty = 1, cursor_shown = 1;
+static int pinch_active;
+static int pinch_base_distance;
+static float pinch_start_scale;
+static int wifi_up, route_up, internet_state = -1, storage_up, slnet_up;
+static pid_t ping_pid = -1;
+static long ping_deadline, next_ping;
 static volatile sig_atomic_t quit;
 
 static void on_signal(int sig) { (void)sig; quit = 1; }
@@ -74,19 +86,24 @@ static int glyph(uint32_t c) { /* index into font[], or -1 */
 }
 
 /* span is 2 for a character that takes two cells */
-static void blit(int x0, int y0, uint32_t c, uint32_t fg, uint32_t bg, int span) {
+static void blit(int x0, int y0, uint32_t c, uint32_t fg, uint32_t bg, int span, float scale) {
   int g = c && c != ' ' ? glyph(c) : -1;
   int ink = g < 0 ? 0 : (font[g].wide ? 2 : 1) * FONT_W; /* columns the glyph has */
-  for (int y = 0; y < CH; y++) {
+  int w = (int)(FONT_W * scale + 0.5f);
+  int h = (int)(FONT_H * scale + 0.5f);
+  for (int y = 0; y < h; y++) {
     uint32_t *line = k.px + (size_t)(y0 + y) * k.stride + x0;
-    unsigned bits = g < 0 ? 0 : font[g].row[y / SCALE];
-    for (int x = 0; x < CW * span; x++)
-      line[x] = x / SCALE < ink && bits & (0x80000000u >> (x / SCALE)) ? fg : bg;
+    int sy = (int)(y / scale);
+    unsigned bits = g < 0 ? 0 : font[g].row[sy];
+    for (int x = 0; x < w * span; x++) {
+      int sx = (int)(x / scale);
+      line[x] = sx < ink && bits & (0x80000000u >> sx) ? fg : bg;
+    }
   }
 }
 
 static void draw_char(int col, int row, uint32_t c, uint32_t fg, uint32_t bg, int span) {
-  blit(SIDE + col * CW, TOP + row * CH, c, fg, bg, span);
+  blit(SIDE + col * CW, TOP + row * CH, c, fg, bg, span, font_scale);
 }
 
 static uint32_t rgb(VTermColor c) {
@@ -100,7 +117,7 @@ static struct { const char *label; int action; const char *input; } menu[] = {
   {"Close menu", CLOSE, NULL},
   {"Show system (uname -a)", TYPE, "uname -a\n"},
   {"Show date", TYPE, "date\n"},
-  {"Show network (ip addr)", TYPE, "ip -4 addr\n"},
+  {"Network diagnostics", TYPE, "sl-ctl net status\n"},
   {"Capture screenshot", SCREENSHOT, NULL},
   {"Copy Bash and SL logs", COPYLOGS, NULL},
   {"List / (ls /)", TYPE, "ls /\n"},
@@ -131,6 +148,155 @@ static void draw_text(int row, const char *s, uint32_t fg, uint32_t bg) {
   int col = 0;
   for (; *s && col < cols; s++, col++) draw_char(col, row, (unsigned char)*s, fg, bg, 1);
   for (; col < cols; col++) draw_char(col, row, ' ', fg, bg, 1);
+}
+
+static void draw_status_word(const char *s, int *x, uint32_t fg) {
+  const float scale = 1.0f;
+  for (; *s; s++, *x += (int)(FONT_W * scale + 0.5f))
+    blit(*x, 52, (unsigned char)*s, fg, 0x101820, 1, scale);
+}
+
+static int interface_up(void) {
+  char text[32];
+  FILE *f = fopen("/sys/class/net/wlan0/operstate", "r");
+  if (f) {
+    if (fgets(text, sizeof(text), f)) {
+      text[strcspn(text, "\r\n")] = 0;
+      fclose(f);
+      if (!strcmp(text, "up")) return 1;
+    } else fclose(f);
+  }
+  f = fopen("/sys/class/net/wlan0/carrier", "r");
+  if (!f) return 0;
+  int up = fgets(text, sizeof(text), f) && text[0] == '1';
+  fclose(f);
+  return up;
+}
+
+static int default_route_up(void) {
+  FILE *f = fopen("/proc/net/route", "r");
+  if (!f) return 0;
+  char line[256];
+  fgets(line, sizeof(line), f);
+  int found = 0;
+  while (fgets(line, sizeof(line), f)) {
+    char iface[64];
+    unsigned long dest, gateway;
+    unsigned flags;
+    if (sscanf(line, "%63s %lx %lx %x", iface, &dest, &gateway, &flags) == 4 &&
+        dest == 0 && (flags & 1)) { found = 1; break; }
+  }
+  fclose(f);
+  return found;
+}
+
+static int shared_storage_up(void) {
+  struct statfs fs;
+  if (statfs("/sdcard/Download", &fs) != 0) return 0;
+  /* Android shared storage is exposed as FUSE, or sdcardfs on older builds. */
+  if ((unsigned long)fs.f_type != (unsigned long)FUSE_SUPER_MAGIC &&
+      (unsigned long)fs.f_type != 0x5dca2df5UL) return 0;
+  return access("/sdcard/Download", W_OK) == 0 ? 1 : 2;
+}
+
+static int slnet_running(void) {
+  FILE *f = fopen("/dev/still-linux-net/guardian.pid", "r");
+  if (!f) return 0;
+  int pid = 0;
+  if (fscanf(f, "%d", &pid) != 1 || pid <= 1) { fclose(f); return 0; }
+  fclose(f);
+  if (kill((pid_t)pid, 0) != 0) return 0;
+  char path[64], cmdline[512];
+  snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+  f = fopen(path, "r");
+  if (!f) return 0;
+  size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
+  fclose(f);
+  for (size_t i = 0; i < n; i++) if (!cmdline[i]) cmdline[i] = ' ';
+  cmdline[n] = 0;
+  return strstr(cmdline, "ctl.sh") != NULL && strstr(cmdline, "daemon") != NULL;
+}
+
+static void start_ping_probe(void) {
+  ping_pid = fork();
+  if (ping_pid != 0) return;
+  int nullfd = open("/dev/null", O_RDWR);
+  if (nullfd >= 0) { dup2(nullfd, 0); dup2(nullfd, 1); dup2(nullfd, 2); if (nullfd > 2) close(nullfd); }
+  execl("/system/bin/ping", "ping", "-c", "1", "-W", "2", "9.9.9.9", (char *)NULL);
+  execl("/system/bin/toybox", "toybox", "ping", "-c", "1", "-W", "2", "9.9.9.9", (char *)NULL);
+  _exit(127);
+}
+
+static void update_status(long now) {
+  wifi_up = interface_up();
+  route_up = default_route_up();
+  storage_up = shared_storage_up();
+  slnet_up = slnet_running();
+  int changed = 0;
+  static int old_wifi = -2, old_route = -2, old_storage = -2, old_slnet = -2, old_internet = -2;
+  if (wifi_up != old_wifi || route_up != old_route || storage_up != old_storage || slnet_up != old_slnet) changed = 1;
+  old_wifi = wifi_up; old_route = route_up; old_storage = storage_up;
+  old_slnet = slnet_up;
+
+  if (!route_up) {
+    if (ping_pid > 0) { kill(ping_pid, SIGTERM); waitpid(ping_pid, NULL, 0); ping_pid = -1; }
+    internet_state = 0;
+    next_ping = now + 10000;
+  } else if (ping_pid > 0) {
+    int status;
+    pid_t done = waitpid(ping_pid, &status, WNOHANG);
+    if (done == ping_pid) {
+      internet_state = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      ping_pid = -1;
+      next_ping = now + 10000;
+    } else if (now >= ping_deadline) {
+      kill(ping_pid, SIGTERM); waitpid(ping_pid, NULL, 0); ping_pid = -1;
+      internet_state = 0;
+      next_ping = now + 10000;
+    }
+  } else if (now >= next_ping) {
+    start_ping_probe();
+    if (ping_pid > 0) ping_deadline = now + 3000;
+    next_ping = now + 10000;
+    internet_state = -1;
+  }
+  if (internet_state != old_internet) changed = 1;
+  old_internet = internet_state;
+  if (changed) dirty = 1;
+}
+
+static void draw_status_bar(void) {
+  for (int y = 42; y < 80; y++) {
+    uint32_t *line = k.px + (size_t)y * k.stride;
+    for (int x = 0; x < 310 && x < k.w; x++) line[x] = 0x101820;
+    for (int x = k.w - 340 > 0 ? k.w - 340 : 0; x < k.w; x++) line[x] = 0x101820;
+  }
+  int x = 14;
+  draw_status_word("WIFI:", &x, 0xb7c7d7);
+  x += 8;
+  draw_status_word(wifi_up ? "UP" : "DOWN", &x, wifi_up ? 0x48d597 : 0xff6b6b);
+  x += 16;
+  draw_status_word("ROUTE:", &x, 0xb7c7d7);
+  x += 8;
+  draw_status_word(route_up ? "UP" : "DOWN", &x, route_up ? 0x48d597 : 0xff6b6b);
+
+  const char *net = internet_state < 0 ? "CHECK" : internet_state ? "OK" : "LOST";
+  const char *sd = storage_up == 1 ? "OK" : storage_up == 2 ? "LOCKED" : "LOST";
+  const char *slnet = slnet_up ? "RUNNING" : "DEAD";
+  int right_width = (int)(strlen("INTERNET:") + 1 + strlen(net) + 3 + strlen("SD:") + 1 + strlen(sd) +
+                          2 + strlen("SL-NET:") + 1 + strlen(slnet)) * FONT_W;
+  x = k.w - right_width - 14;
+  draw_status_word("INTERNET:", &x, 0xb7c7d7);
+  x += 8;
+  draw_status_word(net, &x, internet_state < 0 ? 0xffc857 : internet_state ? 0x48d597 : 0xff6b6b);
+  x += 24;
+  draw_status_word("SD:", &x, 0xb7c7d7);
+  x += 8;
+  draw_status_word(sd, &x, storage_up == 1 ? 0x48d597 : storage_up == 2 ? 0xffc857 : 0xff6b6b);
+  x += 16;
+  draw_status_word("SL-NET:", &x, 0xb7c7d7);
+  x += 8;
+  draw_status_word(slnet, &x, slnet_up ? 0x48d597 : 0xff6b6b);
 }
 
 /* ---- onscreen keyboard: layout and drawing ---- */
@@ -186,11 +352,11 @@ static void draw_keys(void) {
     for (int y = keys[i].y + 3; y < keys[i].y + OSK_KEY_H - 3; y++)
       for (int x = keys[i].x + 3; x < keys[i].x + keys[i].w - 3; x++)
         k.px[(size_t)y * k.stride + x] = bg;
-    int len = strlen(l), x = keys[i].x + (keys[i].w - len * CW) / 2;
+    int len = strlen(l), x = keys[i].x + (keys[i].w - len * KCW) / 2;
     for (int j = 0; j < len; j++) {
       char c = l[j];
       if (shift && len == 1 && c >= 'a' && c <= 'z') c -= 32;
-      blit(x + j * CW, keys[i].y + (OSK_KEY_H - CH) / 2, c, 0xffffff, bg, 1);
+      blit(x + j * KCW, keys[i].y + (OSK_KEY_H - KCH) / 2, c, 0xffffff, bg, 1, OSK_SCALE);
     }
   }
 }
@@ -209,8 +375,9 @@ static void redraw(void) {
                 cell.width == 2 && col + 1 < cols ? 2 : 1);
     }
   /* in the bottom margin, so it covers none of the terminal */
+  draw_status_bar();
   if (osk_on) draw_keys();
-  else draw_text(rows, notice[0] ? notice : "    Power: menu | hold both volume keys: quit", 0x00b894, 0);
+  else draw_text(rows, notice[0] ? notice : "Power: menu | pinch font | hold both vol: quit", 0x00b894, 0);
   if (menu_open) {
     draw_text(0, " Volume: move    Power: select", 0, 0x00b894);
     for (int i = 0, row = 1; i < ITEMS; i++) {
@@ -238,7 +405,7 @@ static void reply(const char *s, size_t n, void *u) { (void)u; if (!mute) send_p
 /* ---- input devices ---- */
 
 #define FINGERS 10
-struct finger { int x, y, fresh, key; }; /* key: index + 1 of the key held */
+struct finger { int x, y, fresh, down, key; }; /* key: index + 1 of the key held */
 static struct {
   int fd, num, keyboard;
   int touch, slots, slot, xmin, xmax, ymin, ymax;
@@ -272,7 +439,7 @@ static void scan_input(int want_keyboard) {
     if (!button && !touch && !(keyboard && want_keyboard)) { close(fd); continue; }
     /* Android must not react to these too. A compositor owns the keyboard. */
     /* a touchscreen is only ours while the onscreen keyboard is showing */
-    if (touch ? osk_on && !seat_active() : !(seat_active() && keyboard)) ioctl(fd, EVIOCGRAB, 1);
+    if (touch ? !seat_active() : !(seat_active() && keyboard)) ioctl(fd, EVIOCGRAB, 1);
     memset(&dev[ndev], 0, sizeof dev[ndev]);
     if (touch) {
       struct input_absinfo x = {0}, y = {0}, slot = {0};
@@ -296,6 +463,51 @@ static void scan_input(int want_keyboard) {
 
 static int repeat_key; /* index + 1 of a held key that repeats */
 static long repeat_at;
+
+static void resize_terminal(void) {
+  int nc = (k.w - 2 * SIDE) / CW;
+  int nr = (k.h - TOP - BOTTOM - (osk_on ? OSK_ROWS * OSK_KEY_H : 0)) / CH;
+  if (nc < 1) nc = 1;
+  if (nr < 1) nr = 1;
+  if (nc == cols && nr == rows) { dirty = 1; return; }
+  cols = nc; rows = nr;
+  vterm_set_size(vt, rows, cols);
+  vterm_screen_flush_damage(screen);
+  vterm_state_get_cursorpos(vterm_obtain_state(vt), &cursor);
+  struct winsize size = {.ws_row = rows, .ws_col = cols};
+  ioctl(master, TIOCSWINSZ, &size);
+  dirty = 1;
+}
+
+static void update_pinch(int i) {
+  int first = -1, second = -1;
+  for (int n = 0; n < FINGERS; n++) {
+    if (!dev[i].finger[n].down) continue;
+    if (first < 0) first = n;
+    else { second = n; break; }
+  }
+  if (first < 0 || second < 0 || osk_on || menu_open || seat_active()) {
+    pinch_active = 0;
+    return;
+  }
+  int dx = abs(dev[i].finger[first].x - dev[i].finger[second].x);
+  int dy = abs(dev[i].finger[first].y - dev[i].finger[second].y);
+  int distance = dx + dy;
+  if (!pinch_active || pinch_base_distance <= 0) {
+    pinch_base_distance = distance;
+    pinch_start_scale = font_scale;
+    pinch_active = 1;
+    return;
+  }
+  if (distance <= 0) return;
+  float next = pinch_start_scale * (float)distance / pinch_base_distance;
+  if (next < 0.75f) next = 0.75f;
+  if (next > 3.0f) next = 3.0f;
+  if (next < font_scale - 0.025f || next > font_scale + 0.025f) {
+    font_scale = next;
+    resize_terminal();
+  }
+}
 
 static void type_key(const char *l) {
   VTermModifier mod = (shift ? VTERM_MOD_SHIFT : 0) | (ctrl ? VTERM_MOD_CTRL : 0) |
@@ -324,7 +536,9 @@ static void release_keys(void) {
   repeat_key = 0;
   for (int i = 0; i < nkeys; i++) keys[i].held = 0;
   for (int i = 0; i < ndev; i++)
-    for (int f = 0; f < FINGERS; f++) dev[i].finger[f].key = dev[i].finger[f].fresh = 0;
+    for (int f = 0; f < FINGERS; f++)
+      dev[i].finger[f].key = dev[i].finger[f].fresh = dev[i].finger[f].down = 0;
+  pinch_active = 0;
   dirty = 1;
 }
 
@@ -366,16 +580,18 @@ static void touch_input(int i, const struct input_event *e) {
   else if ((dev[i].slots && e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID) ||
            (!dev[i].slots && e->type == EV_KEY && e->code == BTN_TOUCH)) {
     lift(f);
-    f->fresh = dev[i].slots ? e->value >= 0 : e->value;
+    f->down = dev[i].slots ? e->value >= 0 : e->value;
+    f->fresh = f->down;
   } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
     for (int n = 0; n < FINGERS; n++) { /* the position is complete now */
       struct finger *g = &dev[i].finger[n];
       if (!g->fresh) continue;
       g->fresh = 0;
-      if (dev[i].xmax > dev[i].xmin && dev[i].ymax > dev[i].ymin)
+      if (osk_on && !menu_open && dev[i].xmax > dev[i].xmin && dev[i].ymax > dev[i].ymin)
         press(g, (long)(g->x - dev[i].xmin) * k.w / (dev[i].xmax - dev[i].xmin + 1),
               (long)(g->y - dev[i].ymin) * k.h / (dev[i].ymax - dev[i].ymin + 1));
     }
+    update_pinch(i);
   }
 }
 
@@ -390,13 +606,8 @@ static void set_osk(int on) {
   osk_on = on;
   shift = ctrl = alt = layer = 0;
   if (on) build_keys();
-  grab_touch(on);
-  rows = (k.h - TOP - BOTTOM - (on ? OSK_ROWS * OSK_KEY_H : 0)) / CH;
-  vterm_set_size(vt, rows, cols);
-  vterm_screen_flush_damage(screen);
-  vterm_state_get_cursorpos(vterm_obtain_state(vt), &cursor);
-  struct winsize size = {.ws_row = rows, .ws_col = cols};
-  ioctl(master, TIOCSWINSZ, &size);
+  if (!seat_active()) grab_touch(1);
+  resize_terminal();
   memset(k.px, 0, (size_t)k.stride * k.h * 4);
   for (int i = 0; i < ITEMS; i++)
     if (menu[i].action == OSK)
@@ -414,14 +625,14 @@ static void seat_acquire(void) {
   fprintf(stderr, "seat: a program asked for the screen\n");
   menu_open = 0;
   grab_keyboards(0);
-  if (osk_on) grab_touch(0);
+  grab_touch(0);
   kms_pause();
 }
 static void seat_release(void) {
   fprintf(stderr, "seat: screen returned\n");
   if (kms_resume(&k)) quit = 1; /* cannot draw: end, so Android comes back */
   grab_keyboards(1);
-  if (osk_on) grab_touch(1);
+  grab_touch(1);
   menu_open = 0;
   dirty = 1;
 }
@@ -529,12 +740,14 @@ static void reboot_phone(const char *flag) {
 }
 
 static int save_screenshot(char *path, size_t path_size) {
+  const char *dir = "/data/adb/still-linux/sl-logs/screenshots";
   time_t t = time(NULL);
   struct tm tm;
   if (!localtime_r(&t, &tm) ||
-      !strftime(path, path_size, "/sdcard/Download/sl-logs/%Y%m%d-%H%M%S-screenshot.bmp", &tm))
+      !strftime(path, path_size, "/data/adb/still-linux/sl-logs/screenshots/%Y%m%d-%H%M%S-screenshot.bmp", &tm))
     return -1;
-  mkdir("/sdcard/Download/sl-logs", 0775);
+  mkdir("/data/adb/still-linux/sl-logs", 0700);
+  mkdir(dir, 0700);
   FILE *f = fopen(path, "wb");
   if (!f) return -1;
   unsigned row = (k.w * 3 + 3) & ~3u;
@@ -602,13 +815,14 @@ static void select_item(void) {
         redraw();
       } else {
         run_debug_action("record-screenshot", path,
-                         "Screenshot saved: /sdcard/Download/sl-logs");
+                         "Screenshot saved internally; copied to sl-logs when storage returns");
       }
       break;
     }
     case COPYLOGS:
       hide_menu();
-      run_debug_action("copy-shell-logs", NULL, "Bash and SL logs copied under sl-logs");
+      run_debug_action("copy-shell-logs", NULL,
+                       "Bash and SL logs saved internally; shared copy waits for storage");
       break;
     case EXIT: quit = 1; break;
     case REBOOT: reboot_phone(NULL); hide_menu(); break;
@@ -651,7 +865,7 @@ static void read_input(int i) {
     return;
   }
   for (int j = 0; j < n / (ssize_t)sizeof *ev; j++) {
-    if (dev[i].touch && osk_on && !menu_open && !seat_active()) touch_input(i, &ev[j]);
+    if (dev[i].touch && !seat_active()) touch_input(i, &ev[j]);
     else if (dev[i].touch && ev[j].type == EV_ABS && ev[j].code == ABS_MT_SLOT)
       dev[i].slot = ev[j].value; /* stay in step while not typing */
     if (ev[j].type == EV_KEY && !button(ev[j].code, ev[j].value) && dev[i].keyboard &&
@@ -675,7 +889,10 @@ static pid_t start_shell(void) {
   master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
   if (master < 0 || grantpt(master) || unlockpt(master)) { perror("pty"); return -1; }
   const char *name = ptsname(master), *sh = getenv("SL_SHELL");
-  if (!sh) sh = "/system/bin/sh";
+  if (!sh) {
+    if (access("/data/adb/still-linux/root/bin/bash", X_OK) == 0) sh = "/data/adb/still-linux/root/bin/bash";
+    else sh = "/system/bin/sh";
+  }
   struct winsize size = {.ws_row = rows, .ws_col = cols};
   pid_t pid = fork();
   if (pid) return pid;
@@ -692,6 +909,20 @@ static pid_t start_shell(void) {
   setenv("SEATD_SOCK", SEAT_SOCK, 1);
   setenv("LIBSEAT_BACKEND", "seatd", 1);
   if (chdir(getenv("HOME"))) {}
+  const char *boxd = "/data/adb/modules/still-linux/features/boxd/bin/boxd";
+  const char *module_services = "/data/adb/modules/still-linux/services";
+  const char *internal_services = "/data/adb/still-linux/services";
+  const char *sd_services = "/sdcard/SL/services";
+  if (access(boxd, X_OK) == 0) {
+    execl(boxd, boxd, "--userland-tty", "--tty-shell", sh,
+          "--services-dir", module_services,
+          "--services-dir", internal_services,
+          "--services-dir", sd_services,
+          "--journal-dir", "/data/adb/still-linux/sl-logs/boxd", (char *)NULL);
+    dprintf(STDERR_FILENO, "BoxD failed to start: %s\n", strerror(errno));
+  } else {
+    dprintf(STDERR_FILENO, "BoxD unavailable at %s; services will not start\n", boxd);
+  }
   execl(sh, sh, "-i", (char *)NULL);
   _exit(127);
 }
@@ -742,7 +973,7 @@ int tty_main(int argc, char **argv) {
     if (seat_listen(SEAT_SOCK, &seat_ops)) perror("seat: cannot listen");
   }
 
-  long end = seconds > 0 ? now_ms() + seconds * 1000 : 0, scanned = -5000, drawn = 0;
+  long end = seconds > 0 ? now_ms() + seconds * 1000 : 0, scanned = -5000, status_scanned = -5000, drawn = 0;
   int ssh_alive = use_ssh;
   while (shell > 0 && !quit) {
     long now = now_ms();
@@ -760,6 +991,7 @@ int tty_main(int argc, char **argv) {
       dirty = 1;
     }
     if (now - scanned >= 2000) { scan_input(use_keys); scanned = now; }
+    if (now - status_scanned >= 1000) { update_status(now); status_scanned = now; }
     if (dirty && (!seat_active() || menu_open) && now - drawn >= 30) { dirty = 0; redraw(); drawn = now; }
 
     struct pollfd p[4 + MAXDEV];
@@ -795,6 +1027,7 @@ int tty_main(int argc, char **argv) {
   }
 
   seat_close(); /* before Android needs the screen back */
+  if (ping_pid > 0) { kill(ping_pid, SIGTERM); waitpid(ping_pid, NULL, 0); ping_pid = -1; }
   if (raw) tcsetattr(0, TCSANOW, &saved);
   for (int i = 0; i < ndev; i++) close(dev[i].fd);
   if (shell > 0) { kill(-shell, SIGHUP); close(master); waitpid(shell, NULL, WNOHANG); }

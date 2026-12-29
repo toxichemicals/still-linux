@@ -4,6 +4,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cache="${TAPEPACK_CACHE:-$PWD/.cache}"
 mkdir -p "$1" "$cache/tty"
+mkdir -p "$cache/zig-global" "$cache/zig-local"
+export ZIG_GLOBAL_CACHE_DIR="$cache/zig-global" ZIG_LOCAL_CACHE_DIR="$cache/zig-local"
 out=$(cd "$1" && pwd)
 
 # terminal emulator (libvterm, MIT) and font (FreeBSD's Gallant, BSD), pinned
